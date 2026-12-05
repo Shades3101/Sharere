@@ -25,9 +25,9 @@ enum Cmd {
     Id,
     /// Run, stay visible to other devices and receive files (Ctrl-C to stop).
     Listen {
-        /// Accept every incoming transfer without asking.
+        /// Ask before accepting files, even from paired devices.
         #[arg(long)]
-        yes: bool,
+        ask: bool,
         /// Where to save received files (default: Downloads/Sharere).
         #[arg(long)]
         save_to: Option<PathBuf>,
@@ -42,7 +42,18 @@ enum Cmd {
         #[arg(long)]
         text: Option<String>,
     },
-    /// List Sharere devices on this network.
+    /// Pair with a device on this network (one time). Both screens show a
+    /// 6-digit code; confirm it on both.
+    Pair {
+        /// Device ID, or a unique prefix / device name.
+        target: String,
+    },
+    /// Remove a paired device.
+    Forget {
+        /// Device ID, or a unique prefix / device name.
+        target: String,
+    },
+    /// List your paired devices and Sharere devices on this network.
     Devices {
         /// Seconds to scan.
         #[arg(long, default_value_t = 4)]
@@ -82,9 +93,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    if let Cmd::Listen { yes, save_to } = &cli.cmd {
-        if *yes {
-            config.accept_mode = AcceptMode::AcceptAll;
+    if let Cmd::Listen { ask, save_to } = &cli.cmd {
+        if *ask {
+            config.accept_mode = AcceptMode::Ask;
         }
         if let Some(dir) = save_to {
             config.download_dir = dir.clone();
@@ -96,6 +107,16 @@ async fn main() -> Result<()> {
         Cmd::Listen { .. } => listen(&node).await,
         Cmd::Send { target, paths, text } => send(&node, &target, paths, text).await,
         Cmd::Devices { wait } => devices(&node, wait).await,
+        Cmd::Pair { target } => pair(&node, &target).await,
+        Cmd::Forget { target } => {
+            let id = resolve(&node, &target).await?;
+            if node.forget(&id)? {
+                println!("Forgot {}.", short(&id));
+            } else {
+                println!("{} wasn't paired.", short(&id));
+            }
+            Ok(())
+        }
         Cmd::Bench { target, mb, streams } => run_bench(&node, &target, mb, streams).await,
     };
     node.shutdown().await;
@@ -110,7 +131,7 @@ async fn listen(node: &Node) -> Result<()> {
     let mut devices = node.devices();
     let mut events = node.events();
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    let mut asking: Option<String> = None;
+    let mut asking: Option<Prompt> = None;
     let mut last_print = std::time::Instant::now();
     loop {
         tokio::select! {
@@ -118,16 +139,18 @@ async fn listen(node: &Node) -> Result<()> {
             changed = devices.changed() => {
                 changed?;
                 let map = devices.borrow_and_update().clone();
-                println!("Nearby devices: {}", map.len());
+                println!("Devices:");
                 for d in map.values() {
-                    println!("  {} ({}) {}", d.name, d.os, short(&d.id));
+                    println!("  {}", device_line(d));
                 }
             }
             line = stdin.next_line(), if asking.is_some() => {
-                let id = asking.take().expect("guarded");
                 let yes = matches!(line?.as_deref().map(str::trim), Some("y" | "Y" | "yes"));
-                node.respond(&id, yes);
-                println!("{}", if yes { "Accepted." } else { "Declined." });
+                match asking.take().expect("guarded") {
+                    Prompt::Transfer(id) => { node.respond(&id, yes); }
+                    Prompt::Pair(id) => { node.confirm_pair(&id, yes); }
+                }
+                println!("{}", if yes { "OK." } else { "Declined." });
             }
             ev = events.recv() => {
                 let Ok(ev) = ev else { continue };
@@ -137,7 +160,15 @@ async fn listen(node: &Node) -> Result<()> {
                             "\n{} wants to send {}{} ({}). Accept? [y/N]",
                             t.peer_name, describe(&t.names, t.files), if t.has_text { " + text" } else { "" }, size(t.total_bytes)
                         );
-                        asking = Some(t.id);
+                        asking = Some(Prompt::Transfer(t.id));
+                    }
+                    Event::PairCode { pair_id, peer_name, code, .. } => {
+                        println!("\n{peer_name} wants to pair with this device.");
+                        println!("Does the other screen show the code {code}? [y/N]");
+                        asking = Some(Prompt::Pair(pair_id));
+                    }
+                    Event::PairFinished { success, error, .. } => {
+                        if success { println!("Paired!"); } else { println!("Pairing didn't complete: {}", error.unwrap_or_default()); }
                     }
                     Event::Started { transfer: t } if t.direction == Direction::Receive => {
                         println!("Receiving {} from {}...", describe(&t.names, t.files), t.peer_name);
@@ -224,9 +255,53 @@ async fn devices(node: &Node, wait: u64) -> Result<()> {
         println!("Make sure the other laptop is running `sharere listen` on the same Wi-Fi.");
     }
     for d in map.values() {
-        println!("{}  {} ({}, v{})  {:?}", d.id, d.name, d.os, d.version, d.addrs);
+        println!("{}  {}", d.id, device_line(d));
     }
     Ok(())
+}
+
+fn device_line(d: &sharere_core::Device) -> String {
+    format!(
+        "{} ({}) — {}{}",
+        d.name,
+        d.os,
+        if d.paired { "paired" } else { "not paired" },
+        if d.online { ", online" } else { ", offline" }
+    )
+}
+
+enum Prompt {
+    Transfer(String),
+    Pair(String),
+}
+
+async fn pair(node: &Node, target: &str) -> Result<()> {
+    let id = resolve(node, target).await?;
+    let mut events = node.events();
+    let n = node.clone();
+    let mut task = tokio::spawn(async move { n.pair(id).await });
+    println!("Contacting {}...", short(&id));
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        tokio::select! {
+            r = &mut task => {
+                let dev = r??;
+                println!("Paired with {}! You can now send files to it.", dev.name);
+                return Ok(());
+            }
+            ev = events.recv() => {
+                if let Ok(Event::PairCode { pair_id, peer_name, code, .. }) = ev {
+                    println!("\nPairing code: {code}");
+                    println!("Check that {peer_name} shows the same code, and confirm there too.");
+                    println!("Same code? [y/N]");
+                    let line = stdin.next_line().await?;
+                    let yes = matches!(line.as_deref().map(str::trim), Some("y" | "Y" | "yes"));
+                    node.confirm_pair(&pair_id, yes);
+                    if yes { println!("Waiting for the other device..."); }
+                }
+            }
+        }
+    }
 }
 
 /// Resolve a device by full ID, ID prefix or name (waiting briefly for mDNS).

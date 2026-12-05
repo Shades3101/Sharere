@@ -26,6 +26,7 @@ pub mod close {
     pub const OK: u32 = 0;
     pub const CANCELLED: u32 = 1;
     pub const ERROR: u32 = 2;
+    pub const NOT_PAIRED: u32 = 3;
 }
 
 pub type TransferId = [u8; 16];

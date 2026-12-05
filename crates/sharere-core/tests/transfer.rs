@@ -38,9 +38,42 @@ fn loopback(n: &Node) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-/// Make `a` able to reach `b` without mDNS.
+/// Make `a` and `b` able to reach each other without mDNS.
 fn link(a: &Node, b: &Node) {
     a.remember_addrs(b.id(), &[loopback(b)]);
+    b.remember_addrs(a.id(), &[loopback(a)]);
+}
+
+/// Answers every pairing prompt on `n` with `accept`; returns the codes shown.
+fn auto_confirm(n: &Node, accept: bool) -> tokio::task::JoinHandle<Vec<String>> {
+    let mut ev = n.events();
+    let n = n.clone();
+    tokio::spawn(async move {
+        let mut codes = vec![];
+        while let Ok(e) = ev.recv().await {
+            match e {
+                Event::PairCode { pair_id, code, .. } => {
+                    codes.push(code);
+                    n.confirm_pair(&pair_id, accept);
+                }
+                Event::PairFinished { .. } => return codes,
+                _ => {}
+            }
+        }
+        codes
+    })
+}
+
+/// Links and pairs `a` with `b` through the real pairing protocol.
+async fn pair_up(a: &Node, b: &Node) {
+    link(a, b);
+    let ca = auto_confirm(a, true);
+    let cb = auto_confirm(b, true);
+    tokio::time::timeout(T, a.pair(b.id())).await.unwrap().unwrap();
+    let (ca, cb) = (ca.await.unwrap(), cb.await.unwrap());
+    assert_eq!(ca.len(), 1);
+    assert_eq!(ca, cb, "both screens must show the same code");
+    assert!(a.is_paired(&b.id()) && b.is_paired(&a.id()));
 }
 
 fn write(path: &Path, bytes: &[u8]) {
@@ -56,9 +89,9 @@ const T: Duration = Duration::from_secs(60);
 
 #[tokio::test]
 async fn sends_files_and_folders() {
-    let a = peer("A", AcceptMode::AcceptAll).await;
-    let b = peer("B", AcceptMode::AcceptAll).await;
-    link(&a.node, &b.node);
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
 
     let src = tempfile::tempdir().unwrap();
     let big = pattern(5 * 1024 * 1024 + 123, 7);
@@ -86,9 +119,9 @@ async fn sends_files_and_folders() {
 
 #[tokio::test]
 async fn existing_names_get_numbered() {
-    let a = peer("A", AcceptMode::AcceptAll).await;
-    let b = peer("B", AcceptMode::AcceptAll).await;
-    link(&a.node, &b.node);
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
     let src = tempfile::tempdir().unwrap();
     write(&src.path().join("note.txt"), b"new");
     write(&b.dl.join("note.txt"), b"old");
@@ -100,9 +133,9 @@ async fn existing_names_get_numbered() {
 
 #[tokio::test]
 async fn sends_text() {
-    let a = peer("A", AcceptMode::AcceptAll).await;
-    let b = peer("B", AcceptMode::AcceptAll).await;
-    link(&a.node, &b.node);
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
     let mut ev = b.node.events();
     a.node.send_text(b.node.id(), "hello from A ✓".into()).await.unwrap();
     let text = tokio::time::timeout(T, async {
@@ -120,9 +153,9 @@ async fn sends_text() {
 
 #[tokio::test]
 async fn ask_mode_accept_and_decline() {
-    let a = peer("A", AcceptMode::AcceptAll).await;
+    let a = peer("A", AcceptMode::Auto).await;
     let b = peer("B", AcceptMode::Ask).await;
-    link(&a.node, &b.node);
+    pair_up(&a.node, &b.node).await;
     let src = tempfile::tempdir().unwrap();
     write(&src.path().join("x.txt"), b"x");
 
@@ -158,9 +191,9 @@ async fn ask_mode_accept_and_decline() {
 /// half of the file from an earlier attempt with the same transfer id.
 #[tokio::test]
 async fn resumes_from_partial_file() {
-    let a = peer("A", AcceptMode::AcceptAll).await;
-    let b = peer("B", AcceptMode::AcceptAll).await;
-    link(&a.node, &b.node);
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
     let src = tempfile::tempdir().unwrap();
     let data = pattern(8 * 1024 * 1024, 3);
     write(&src.path().join("movie.mp4"), &data);
@@ -190,9 +223,9 @@ async fn resumes_from_partial_file() {
 /// a failure, and cleaned so the next attempt starts fresh.
 #[tokio::test]
 async fn detects_corrupted_partial_and_recovers() {
-    let a = peer("A", AcceptMode::AcceptAll).await;
-    let b = peer("B", AcceptMode::AcceptAll).await;
-    link(&a.node, &b.node);
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
     let src = tempfile::tempdir().unwrap();
     let data = pattern(1024 * 1024, 5);
     write(&src.path().join("doc.pdf"), &data);
@@ -214,9 +247,9 @@ async fn detects_corrupted_partial_and_recovers() {
 /// A hostile peer offering "../evil.txt" is declined and nothing is written.
 #[tokio::test]
 async fn rejects_path_traversal() {
-    let a = peer("A", AcceptMode::AcceptAll).await;
-    let b = peer("B", AcceptMode::AcceptAll).await;
-    link(&a.node, &b.node);
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
     for bad in ["../evil.txt", "/abs.txt", "ok/../../evil.txt", "CON", "a\\..\\b"] {
         let conn = a.node.endpoint().connect(b.node.id(), proto::ALPN).await.unwrap();
         let (mut s, mut r) = conn.open_bi().await.unwrap();
@@ -236,9 +269,9 @@ async fn rejects_path_traversal() {
 
 #[tokio::test]
 async fn many_small_files() {
-    let a = peer("A", AcceptMode::AcceptAll).await;
-    let b = peer("B", AcceptMode::AcceptAll).await;
-    link(&a.node, &b.node);
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
     let src = tempfile::tempdir().unwrap();
     let n = 2000;
     for i in 0..n {
@@ -255,9 +288,9 @@ async fn many_small_files() {
 
 #[tokio::test]
 async fn receiver_cancel_is_reported_to_sender() {
-    let a = peer("A", AcceptMode::AcceptAll).await;
-    let b = peer("B", AcceptMode::AcceptAll).await;
-    link(&a.node, &b.node);
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
     let src = tempfile::tempdir().unwrap();
     write(&src.path().join("huge.bin"), &pattern(256 * 1024 * 1024, 1));
     let mut ev = b.node.events();
@@ -278,4 +311,71 @@ async fn receiver_cancel_is_reported_to_sender() {
         .unwrap_err();
     assert!(matches!(err.downcast_ref::<TransferError>(), Some(TransferError::Cancelled)), "{err:#}");
     assert!(!b.dl.join("huge.bin").exists());
+}
+
+#[tokio::test]
+async fn unpaired_devices_cannot_send() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    link(&a.node, &b.node);
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("x.txt"), b"x");
+    // The app refuses locally...
+    let err = a.node.send_paths(b.node.id(), &[src.path().join("x.txt")]).await.unwrap_err();
+    assert!(format!("{err:#}").contains("isn't paired"), "{err:#}");
+    // ...and the receiver refuses a hand-made connection before reading anything.
+    let conn = a.node.endpoint().connect(b.node.id(), proto::ALPN).await.unwrap();
+    let reason = conn.closed().await;
+    assert!(format!("{reason}").contains("not paired"), "{reason}");
+    assert!(!b.dl.exists());
+}
+
+#[tokio::test]
+async fn pairing_needs_both_confirmations() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    link(&a.node, &b.node);
+    let ca = auto_confirm(&a.node, true);
+    let cb = auto_confirm(&b.node, false); // B says the code doesn't match
+    let err = tokio::time::timeout(T, a.node.pair(b.node.id())).await.unwrap().unwrap_err();
+    assert!(format!("{err:#}").contains("other device"), "{err:#}");
+    ca.await.unwrap();
+    cb.await.unwrap();
+    assert!(!a.node.is_paired(&b.node.id()));
+    assert!(!b.node.is_paired(&a.node.id()));
+}
+
+#[tokio::test]
+async fn forgotten_device_is_rejected() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("x.txt"), b"x");
+    a.node.send_paths(b.node.id(), &[src.path().join("x.txt")]).await.unwrap();
+
+    assert!(b.node.forget(&a.node.id()).unwrap());
+    let err = a.node.send_paths(b.node.id(), &[src.path().join("x.txt")]).await.unwrap_err();
+    assert!(format!("{err:#}").contains("pair them again"), "{err:#}");
+}
+
+#[tokio::test]
+async fn pairing_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = |n: &str| {
+        let mut c = NodeConfig::new(dir.path().join(n));
+        c.device_name = n.into();
+        c.download_dir = dir.path().join(format!("{n}-dl"));
+        c
+    };
+    let a = Node::start(cfg("A")).await.unwrap();
+    let b = Node::start(cfg("B")).await.unwrap();
+    pair_up(&a, &b).await;
+    let b_id = b.id();
+    a.shutdown().await;
+    let a2 = Node::start(cfg("A")).await.unwrap();
+    assert!(a2.is_paired(&b_id));
+    assert_eq!(a2.paired()[0].name, "B");
+    let dev = a2.devices().borrow().get(&b_id).cloned().unwrap();
+    assert!(dev.paired);
 }

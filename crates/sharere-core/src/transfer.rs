@@ -173,12 +173,16 @@ fn top_names(entries: &[Entry]) -> Vec<String> {
         .collect()
 }
 
-/// Did the peer close the connection with our "cancelled" code?
-fn peer_cancelled(conn: &Connection) -> bool {
+/// Did the peer close the connection with this application code?
+fn closed_with(conn: &Connection, code: u32) -> bool {
     matches!(
         conn.close_reason(),
-        Some(ConnectionError::ApplicationClosed(ac)) if ac.error_code == close::CANCELLED.into()
+        Some(ConnectionError::ApplicationClosed(ac)) if ac.error_code == code.into()
     )
+}
+
+fn peer_cancelled(conn: &Connection) -> bool {
+    closed_with(conn, close::CANCELLED)
 }
 
 fn spawn_progress(shared: Arc<Shared>, id: String, done: Arc<AtomicU64>, total: u64) -> tokio::task::JoinHandle<()> {
@@ -289,6 +293,9 @@ async fn send_once(
     match &res {
         Ok(()) => conn.close(close::OK.into(), b"done"),
         Err(_) if peer_cancelled(&conn) => return Err(TransferError::Cancelled.into()),
+        Err(_) if closed_with(&conn, close::NOT_PAIRED) => {
+            return Err(failed("the other device doesn't recognise this one any more — pair them again"))
+        }
         Err(_) if shared.was_cancelled(&id) => {}
         Err(e) if e.downcast_ref::<TransferError>().is_some() => conn.close(close::ERROR.into(), b"error"),
         Err(_) => {}
@@ -482,7 +489,7 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
     };
 
     let accept = match shared.config.accept_mode {
-        AcceptMode::AcceptAll => true,
+        AcceptMode::Auto => true,
         AcceptMode::Ask => shared.ask(id, info.clone()).await,
     };
     if !accept {

@@ -38,4 +38,10 @@ pub enum Event {
     Declined { id: String, reason: String },
     Cancelled { id: String },
     Failed { id: String, error: String },
+    /// Show this code and ask the user to confirm via
+    /// [`crate::Node::confirm_pair`].
+    PairCode { pair_id: String, peer: EndpointId, peer_name: String, code: String },
+    PairFinished { pair_id: String, peer: EndpointId, success: bool, error: Option<String> },
+    /// The list of paired devices changed.
+    PairedChanged,
 }

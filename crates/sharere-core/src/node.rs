@@ -1,5 +1,5 @@
-//! The running Sharere node: one iroh endpoint, LAN discovery and the
-//! protocol router.
+//! The running Sharere node: one iroh endpoint, LAN discovery, pairing and
+//! the protocol router.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -9,11 +9,11 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use iroh::{
     address_lookup::memory::MemoryLookup,
-    endpoint::{presets, PortmapperConfig, QuicTransportConfig, VarInt},
-    protocol::Router,
+    endpoint::{presets, Connection, PortmapperConfig, QuicTransportConfig, VarInt},
+    protocol::{AcceptError, ProtocolHandler, Router},
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
 };
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
@@ -25,18 +25,22 @@ use tracing::{debug, info, warn};
 use crate::{
     bench,
     events::Event,
-    hello, identity,
-    proto::{self, TransferId},
+    hello, identity, pairing,
+    proto::{self, close, TransferId},
     shared::Shared,
+    store::{PairedDevice, Store},
     transfer::{self, ReceiveHandler, Selection},
 };
 
 /// mDNS service name: only Sharere devices answer on `_sharere._udp.local`.
 pub const MDNS_SERVICE: &str = "sharere";
+/// How often paired devices that mDNS can't see are probed directly.
+const PROBE_INTERVAL: Duration = Duration::from_secs(15);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
-    /// Where the identity key and settings live.
+    /// Where the identity key and paired devices live.
     pub data_dir: PathBuf,
     /// Human-friendly name shown to other devices.
     pub device_name: String,
@@ -47,15 +51,18 @@ pub struct NodeConfig {
     /// Where received files are saved.
     pub download_dir: PathBuf,
     pub accept_mode: AcceptMode,
+    /// Announce this device on the LAN. Turn off on public Wi-Fi.
+    pub advertise: bool,
 }
 
-/// What to do with incoming transfers.
+/// What to do with incoming transfers from paired devices. (Devices that
+/// aren't paired can never send anything.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AcceptMode {
+    /// Accept automatically (they're your own devices).
+    Auto,
     /// Emit [`Event::Incoming`] and wait for [`Node::respond`].
     Ask,
-    /// Accept everything (testing / trusted networks only).
-    AcceptAll,
 }
 
 impl NodeConfig {
@@ -66,16 +73,15 @@ impl NodeConfig {
             stream_window: 16 * 1024 * 1024,
             port: 0,
             download_dir: default_download_dir(),
-            accept_mode: AcceptMode::Ask,
+            accept_mode: AcceptMode::Auto,
+            advertise: true,
         }
     }
 }
 
 /// Default data directory, e.g. `~/Library/Application Support/Sharere`.
 pub fn default_data_dir() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Sharere")
+    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("Sharere")
 }
 
 /// Default folder for received files, e.g. `~/Downloads/Sharere`.
@@ -95,7 +101,8 @@ pub fn default_device_name() -> String {
         .unwrap_or_else(|| "Sharere device".to_string())
 }
 
-/// A Sharere device seen on the local network.
+/// A device for the UI: paired devices (online or not) plus unpaired
+/// Sharere devices currently on the network.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
     pub id: EndpointId,
@@ -103,9 +110,24 @@ pub struct Device {
     pub os: String,
     pub version: String,
     pub addrs: Vec<SocketAddr>,
+    pub paired: bool,
+    pub online: bool,
 }
 
 pub type DeviceMap = BTreeMap<EndpointId, Device>;
+
+/// A device we've talked to recently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Nearby {
+    name: String,
+    os: String,
+    version: String,
+    addrs: Vec<SocketAddr>,
+    /// Found by direct probe (not mDNS): re-checked every probe cycle.
+    probed: bool,
+}
+
+type NearbyMap = BTreeMap<EndpointId, Nearby>;
 
 #[derive(Clone)]
 pub struct Node {
@@ -116,6 +138,8 @@ struct Inner {
     router: Router,
     memory: MemoryLookup,
     shared: Arc<Shared>,
+    store: Arc<Store>,
+    nearby_tx: watch::Sender<NearbyMap>,
     devices_tx: watch::Sender<DeviceMap>,
     hello_inflight: Mutex<HashSet<EndpointId>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -123,13 +147,13 @@ struct Inner {
 
 impl Node {
     pub async fn start(config: NodeConfig) -> Result<Self> {
-        std::fs::create_dir_all(&config.data_dir)
-            .with_context(|| format!("creating {}", config.data_dir.display()))?;
+        std::fs::create_dir_all(&config.data_dir).with_context(|| format!("creating {}", config.data_dir.display()))?;
         let secret_key = identity::load_or_create(&config.data_dir)?;
         Self::start_with_key(config, secret_key).await
     }
 
     pub async fn start_with_key(config: NodeConfig, secret_key: SecretKey) -> Result<Self> {
+        let store = Arc::new(Store::open(&config.data_dir)?);
         let transport = QuicTransportConfig::builder()
             .stream_receive_window(VarInt::from_u32(config.stream_window))
             .send_window(config.stream_window as u64 * 8)
@@ -148,44 +172,52 @@ impl Node {
         }
         let endpoint = builder.bind().await.context("binding network endpoint")?;
 
+        // Saved addresses of paired devices, tried when mDNS is blocked.
         let memory = MemoryLookup::new();
-        endpoint
-            .address_lookup()
-            .context("address lookup unavailable")?
-            .add(memory.clone());
-
+        for d in store.list() {
+            if !d.last_addrs.is_empty() {
+                memory.add_endpoint_info(ip_addr(d.id, &d.last_addrs));
+            }
+        }
+        let lookup = endpoint.address_lookup().context("address lookup unavailable")?;
+        lookup.add(memory.clone());
         let mdns = MdnsAddressLookup::builder()
             .service_name(MDNS_SERVICE)
+            .advertise(config.advertise)
             .build(endpoint.id())
             .context("starting LAN discovery (mDNS)")?;
-        endpoint
-            .address_lookup()
-            .context("address lookup unavailable")?
-            .add(mdns.clone());
+        lookup.add(mdns.clone());
 
         let me = hello::Hello::local(&config.device_name);
         cleanup_stale_partials(&config.download_dir);
+        let my_id = endpoint.id();
         let shared = Shared::new(config);
         let router = Router::builder(endpoint)
             .accept(hello::ALPN, hello::HelloHandler::new(me))
-            .accept(bench::ALPN, bench::BenchHandler)
-            .accept(proto::ALPN, ReceiveHandler::new(shared.clone()))
+            .accept(pairing::ALPN, pairing::PairHandler { shared: shared.clone(), store: store.clone(), my_id })
+            .accept(proto::ALPN, PairedOnly { store: store.clone(), inner: ReceiveHandler::new(shared.clone()) })
+            .accept(bench::ALPN, PairedOnly { store: store.clone(), inner: bench::BenchHandler })
             .spawn();
 
-        let (devices_tx, _) = watch::channel(DeviceMap::new());
         let node = Node {
             inner: Arc::new(Inner {
                 router,
                 memory,
                 shared,
-                devices_tx,
+                store,
+                nearby_tx: watch::channel(NearbyMap::new()).0,
+                devices_tx: watch::channel(DeviceMap::new()).0,
                 hello_inflight: Mutex::new(HashSet::new()),
                 tasks: Mutex::new(Vec::new()),
             }),
         };
-
-        let discovery = tokio::spawn(node.clone().run_discovery(mdns));
-        node.inner.tasks.lock().unwrap().push(discovery);
+        node.rebuild_devices();
+        let tasks = vec![
+            tokio::spawn(node.clone().run_discovery(mdns)),
+            tokio::spawn(node.clone().run_device_view()),
+            tokio::spawn(node.clone().run_probe()),
+        ];
+        node.inner.tasks.lock().unwrap().extend(tasks);
         info!(id = %node.id(), "node started");
         Ok(node)
     }
@@ -202,18 +234,92 @@ impl Node {
         &self.inner.shared.config
     }
 
-    /// Transfer events (incoming offers, progress, results).
+    /// Transfer and pairing events.
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.inner.shared.events.subscribe()
     }
 
-    /// Sends files/folders to a device and waits until done.
+    /// Live device list: paired devices plus nearby unpaired ones.
+    pub fn devices(&self) -> watch::Receiver<DeviceMap> {
+        self.inner.devices_tx.subscribe()
+    }
+
+    pub fn paired(&self) -> Vec<PairedDevice> {
+        self.inner.store.list()
+    }
+
+    pub fn is_paired(&self, id: &EndpointId) -> bool {
+        self.inner.store.is_paired(id)
+    }
+
+    /// Local socket addresses this node is reachable on.
+    pub fn local_addrs(&self) -> Vec<SocketAddr> {
+        self.endpoint().addr().ip_addrs().copied().collect()
+    }
+
+    /// Remembers direct addresses for a device, so it can be reached even
+    /// when mDNS is blocked (saved addresses, tests, manual entry).
+    pub fn remember_addrs(&self, id: EndpointId, addrs: &[SocketAddr]) {
+        self.inner.memory.add_endpoint_info(ip_addr(id, addrs));
+    }
+
+    /// Best known address for `id`: current mDNS addresses if we have them,
+    /// otherwise just the ID (iroh then asks the address lookups).
+    pub fn addr_for(&self, id: EndpointId) -> EndpointAddr {
+        match self.inner.nearby_tx.borrow().get(&id) {
+            Some(d) if !d.addrs.is_empty() => ip_addr(id, &d.addrs),
+            _ => EndpointAddr::from(id),
+        }
+    }
+
+    // ── pairing ──
+
+    /// Starts pairing with a device. Both screens show a 6-digit code
+    /// ([`Event::PairCode`]); resolves once both users confirmed.
+    pub async fn pair(&self, with: EndpointId) -> Result<PairedDevice> {
+        if with == self.id() {
+            bail!("can't pair with yourself");
+        }
+        let dev = pairing::pair(self.endpoint(), &self.inner.shared, &self.inner.store, self.addr_for(with)).await?;
+        self.after_pairing(&dev);
+        Ok(dev)
+    }
+
+    /// Answers a [`Event::PairCode`] prompt.
+    pub fn confirm_pair(&self, pair_id: &str, accept: bool) -> bool {
+        match self.inner.shared.pending_pairs.lock().unwrap().remove(pair_id) {
+            Some(tx) => tx.send(accept).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Removes a paired device. It can no longer send to this device.
+    pub fn forget(&self, id: &EndpointId) -> Result<bool> {
+        let removed = self.inner.store.remove(id)?;
+        if removed {
+            self.inner.memory.remove_endpoint_info(*id);
+            self.inner.shared.emit(Event::PairedChanged);
+        }
+        Ok(removed)
+    }
+
+    fn after_pairing(&self, dev: &PairedDevice) {
+        let addrs = self.inner.nearby_tx.borrow().get(&dev.id).map(|n| n.addrs.clone()).unwrap_or_default();
+        if let Err(e) = self.inner.store.seen(&dev.id, None, &addrs) {
+            warn!("saving device addresses: {e:#}");
+        }
+        self.inner.shared.emit(Event::PairedChanged);
+    }
+
+    // ── transfers ──
+
+    /// Sends files/folders to a paired device and waits until done.
     pub async fn send_paths(&self, to: EndpointId, paths: &[PathBuf]) -> Result<TransferId> {
         let selection = transfer::collect(paths)?;
         self.send_selection(to, selection, None).await
     }
 
-    /// Sends a short text (e.g. clipboard) to a device.
+    /// Sends a short text (e.g. clipboard) to a paired device.
     pub async fn send_text(&self, to: EndpointId, text: String) -> Result<TransferId> {
         let empty = Selection { entries: vec![], sources: vec![], skipped: vec![] };
         self.send_selection(to, empty, Some(text)).await
@@ -232,14 +338,10 @@ impl Node {
         text: Option<String>,
         id: Option<TransferId>,
     ) -> Result<TransferId> {
-        let peer_name = self
-            .inner
-            .devices_tx
-            .borrow()
-            .get(&to)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| to.fmt_short().to_string());
-        transfer::send(self.endpoint(), &self.inner.shared, self.addr_for(to), peer_name, selection, text, id).await
+        let Some(dev) = self.inner.store.get(&to) else {
+            bail!("this device isn't paired yet — pair with it first");
+        };
+        transfer::send(self.endpoint(), &self.inner.shared, self.addr_for(to), dev.name, selection, text, id).await
     }
 
     /// Accepts or declines a pending incoming transfer (hex id).
@@ -252,37 +354,44 @@ impl Node {
         parse_id(id).is_some_and(|id| self.inner.shared.cancel(&id))
     }
 
-    /// Live view of nearby Sharere devices.
-    pub fn devices(&self) -> watch::Receiver<DeviceMap> {
-        self.inner.devices_tx.subscribe()
-    }
-
-    /// Local socket addresses this node is reachable on.
-    pub fn local_addrs(&self) -> Vec<SocketAddr> {
-        self.endpoint().addr().ip_addrs().copied().collect()
-    }
-
-    /// Remembers direct addresses for a device, so it can be reached even
-    /// when mDNS is blocked (saved addresses, tests, manual entry).
-    pub fn remember_addrs(&self, id: EndpointId, addrs: &[SocketAddr]) {
-        self.inner.memory.add_endpoint_info(ip_addr(id, addrs));
-    }
-
-    /// Best known address for `id`: the device's last mDNS addresses if we
-    /// have them, otherwise just the ID (iroh then asks address lookup).
-    pub fn addr_for(&self, id: EndpointId) -> EndpointAddr {
-        match self.inner.devices_tx.borrow().get(&id) {
-            Some(d) => ip_addr(id, &d.addrs),
-            None => EndpointAddr::from(id),
-        }
-    }
-
     pub async fn shutdown(&self) {
         for t in self.inner.tasks.lock().unwrap().drain(..) {
             t.abort();
         }
         if let Err(e) = self.inner.router.shutdown().await {
             warn!("shutdown: {e:#}");
+        }
+    }
+
+    // ── device discovery ──
+
+    /// Says hello to a device and records it as nearby.
+    async fn greet(&self, id: EndpointId, addrs: Vec<SocketAddr>, probed: bool) -> bool {
+        if !self.inner.hello_inflight.lock().unwrap().insert(id) {
+            return false;
+        }
+        let addr = if addrs.is_empty() { EndpointAddr::from(id) } else { ip_addr(id, &addrs) };
+        let res = tokio::time::timeout(HELLO_TIMEOUT, hello::query(self.endpoint(), addr, &self.config().device_name)).await;
+        self.inner.hello_inflight.lock().unwrap().remove(&id);
+        match res {
+            Ok(Ok(h)) => {
+                debug!(%id, name = %h.name, probed, "device is reachable");
+                if let Err(e) = self.inner.store.seen(&id, Some(&h.name), &addrs) {
+                    warn!("updating paired device: {e:#}");
+                }
+                self.inner.nearby_tx.send_modify(|m| {
+                    m.insert(id, Nearby { name: h.name, os: h.os, version: h.version, addrs, probed });
+                });
+                true
+            }
+            Ok(Err(e)) => {
+                debug!(%id, "hello failed: {e:#}");
+                false
+            }
+            Err(_) => {
+                debug!(%id, "hello timed out");
+                false
+            }
         }
     }
 
@@ -295,66 +404,135 @@ impl Node {
                     if id == self.id() {
                         continue;
                     }
-                    let addrs = with_loopback(
-                        endpoint_info.ip_addrs().copied().collect(),
-                        &self.local_addrs(),
-                    );
-                    debug!(%id, ?addrs, "mDNS discovered");
-                    // Known device: just refresh its addresses.
-                    let known = self.inner.devices_tx.send_if_modified(|map| match map.get_mut(&id) {
-                        Some(d) if d.addrs != addrs => {
+                    let addrs = with_loopback(endpoint_info.ip_addrs().copied().collect(), &self.local_addrs());
+                    let updated = self.inner.nearby_tx.send_if_modified(|m| match m.get_mut(&id) {
+                        Some(d) if d.addrs != addrs || d.probed => {
                             d.addrs = addrs.clone();
+                            d.probed = false;
                             true
                         }
                         _ => false,
                     });
-                    let present = self.inner.devices_tx.borrow().contains_key(&id);
-                    if known || present {
-                        continue;
+                    if updated {
+                        let _ = self.inner.store.seen(&id, None, &addrs);
                     }
-                    if !self.inner.hello_inflight.lock().unwrap().insert(id) {
+                    if self.inner.nearby_tx.borrow().contains_key(&id) {
                         continue;
                     }
                     let node = self.clone();
                     tokio::spawn(async move {
-                        let res = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            hello::query(
-                                node.endpoint(),
-                                ip_addr(id, &addrs),
-                                &node.inner.shared.config.device_name,
-                            ),
-                        )
-                        .await;
-                        node.inner.hello_inflight.lock().unwrap().remove(&id);
-                        match res {
-                            Ok(Ok(h)) => {
-                                info!(%id, name = %h.name, "found device");
-                                node.inner.devices_tx.send_modify(|map| {
-                                    map.insert(
-                                        id,
-                                        Device {
-                                            id,
-                                            name: h.name,
-                                            os: h.os,
-                                            version: h.version,
-                                            addrs,
-                                        },
-                                    );
-                                });
-                            }
-                            Ok(Err(e)) => debug!(%id, "hello failed: {e:#}"),
-                            Err(_) => debug!(%id, "hello timed out"),
-                        }
+                        node.greet(id, addrs, false).await;
                     });
                 }
                 DiscoveryEvent::Expired { endpoint_id } => {
                     debug!(%endpoint_id, "mDNS expired");
-                    self.inner.devices_tx.send_if_modified(|map| map.remove(&endpoint_id).is_some());
+                    self.inner.nearby_tx.send_if_modified(|m| m.remove(&endpoint_id).is_some());
                 }
                 _ => {}
             }
         }
+    }
+
+    /// Finds paired devices that mDNS can't see (multicast blocked, etc.) by
+    /// trying their saved addresses directly.
+    async fn run_probe(self) {
+        loop {
+            tokio::time::sleep(PROBE_INTERVAL).await;
+            let nearby = self.inner.nearby_tx.borrow().clone();
+            for dev in self.inner.store.list() {
+                match nearby.get(&dev.id) {
+                    Some(n) if !n.probed => continue, // mDNS has it
+                    Some(_) => {
+                        if !self.greet(dev.id, dev.last_addrs.clone(), true).await {
+                            self.inner.nearby_tx.send_if_modified(|m| m.remove(&dev.id).is_some());
+                        }
+                    }
+                    None if !dev.last_addrs.is_empty() => {
+                        self.greet(dev.id, dev.last_addrs.clone(), true).await;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    /// Keeps `devices` = paired ∪ nearby up to date.
+    async fn run_device_view(self) {
+        let mut nearby = self.inner.nearby_tx.subscribe();
+        let mut paired = self.inner.store.subscribe();
+        loop {
+            tokio::select! {
+                r = nearby.changed() => if r.is_err() { return },
+                r = paired.changed() => if r.is_err() { return },
+            }
+            self.rebuild_devices();
+        }
+    }
+
+    fn rebuild_devices(&self) {
+        let nearby = self.inner.nearby_tx.borrow().clone();
+        let mut map = DeviceMap::new();
+        for p in self.inner.store.list() {
+            let n = nearby.get(&p.id);
+            map.insert(
+                p.id,
+                Device {
+                    id: p.id,
+                    name: n.map(|n| n.name.clone()).unwrap_or(p.name),
+                    os: n.map(|n| n.os.clone()).unwrap_or(p.os),
+                    version: n.map(|n| n.version.clone()).unwrap_or_default(),
+                    addrs: n.map(|n| n.addrs.clone()).unwrap_or(p.last_addrs),
+                    paired: true,
+                    online: n.is_some(),
+                },
+            );
+        }
+        for (id, n) in nearby {
+            map.entry(id).or_insert(Device {
+                id,
+                name: n.name,
+                os: n.os,
+                version: n.version,
+                addrs: n.addrs,
+                paired: false,
+                online: true,
+            });
+        }
+        self.inner.devices_tx.send_if_modified(|cur| {
+            if *cur != map {
+                *cur = map;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// Only paired devices may use the wrapped protocol; everyone else is
+/// disconnected before a single message is read.
+#[derive(Clone)]
+struct PairedOnly<H> {
+    store: Arc<Store>,
+    inner: H,
+}
+
+impl<H> std::fmt::Debug for PairedOnly<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PairedOnly")
+    }
+}
+
+impl<H: ProtocolHandler> ProtocolHandler for PairedOnly<H> {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        if !self.store.is_paired(&conn.remote_id()) {
+            debug!(peer = %conn.remote_id(), "rejected: not paired");
+            conn.close(close::NOT_PAIRED.into(), b"not paired");
+            return Err(AcceptError::NotAllowed {
+                meta: Default::default(),
+            });
+        }
+        self.inner.accept(conn).await
     }
 }
 
@@ -382,7 +560,6 @@ fn with_loopback(mut addrs: Vec<SocketAddr>, local: &[SocketAddr]) -> Vec<Socket
     }
     addrs
 }
-
 
 pub fn parse_id(hex: &str) -> Option<TransferId> {
     if hex.len() != 32 {
@@ -423,5 +600,13 @@ mod tests {
         assert_eq!(same[0], "127.0.0.1:2222".parse::<SocketAddr>().unwrap());
         let other = with_loopback(vec!["192.168.1.9:2222".parse().unwrap()], &local);
         assert_eq!(other.len(), 1);
+    }
+
+    #[test]
+    fn parse_id_roundtrip() {
+        let id = [0xab; 16];
+        assert_eq!(parse_id(&crate::proto::hex(&id)), Some(id));
+        assert_eq!(parse_id("zz"), None);
+        assert_eq!(parse_id(&"g".repeat(32)), None);
     }
 }

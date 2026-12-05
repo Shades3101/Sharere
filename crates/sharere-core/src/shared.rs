@@ -27,6 +27,10 @@ pub struct Shared {
     active: Mutex<HashMap<TransferId, Connection>>,
     cancelled: Mutex<HashSet<TransferId>>,
     recv_locks: Mutex<HashMap<(EndpointId, TransferId), TransferLock>>,
+    /// Pairing confirmations waiting for the user, by pair id.
+    pub pending_pairs: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// Held while answering an incoming pairing request.
+    pub pairing_busy: tokio::sync::Mutex<()>,
 }
 
 impl Shared {
@@ -39,6 +43,8 @@ impl Shared {
             active: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
             recv_locks: Mutex::new(HashMap::new()),
+            pending_pairs: Mutex::new(HashMap::new()),
+            pairing_busy: tokio::sync::Mutex::new(()),
         })
     }
 

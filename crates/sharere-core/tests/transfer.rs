@@ -1000,3 +1000,23 @@ async fn cancel_while_scanning_stops_the_send() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!b.dl.join("Many").exists(), "nothing may arrive");
 }
+
+/// A send refused before it started must not leave anything registered:
+/// cancelling its id afterwards finds nothing, and a retry with the same id
+/// works normally.
+#[tokio::test]
+async fn refused_send_leaves_nothing_behind() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    let id: proto::TransferId = [13; 16];
+    let empty = transfer::Selection::empty();
+    let err = a.node.send_selection_with_id(b.node.id(), empty, None, Some(id)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("nothing to send"), "{err:#}");
+    assert!(!a.node.cancel(&proto::hex(&id)), "nothing may stay registered");
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("later.txt"), b"later");
+    let sel = transfer::collect(&[src.path().join("later.txt")]).unwrap();
+    a.node.send_selection_with_id(b.node.id(), sel, None, Some(id)).await.unwrap();
+    assert_eq!(std::fs::read(b.dl.join("later.txt")).unwrap(), b"later");
+}

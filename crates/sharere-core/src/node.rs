@@ -538,7 +538,7 @@ impl Node {
             _ = cancel.wait() => return Err(self.cancelled_before_start(id)),
         }
         let node = self.clone();
-        transfer::send(
+        let res = transfer::send(
             self.endpoint(),
             &self.inner.shared,
             move || node.addr_for(to),
@@ -547,7 +547,12 @@ impl Node {
             text,
             Some(id),
         )
-        .await
+        .await;
+        // `send` normally removes the registration itself, but not when it
+        // refused before starting ("nothing to send"…); a stale entry would
+        // carry its cancel flag over to a retry with the same id.
+        self.inner.shared.end(&id);
+        res
     }
 
     /// Accepts or declines a pending incoming transfer (hex id).

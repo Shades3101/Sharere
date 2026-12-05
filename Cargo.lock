@@ -5142,6 +5142,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rand 0.9.5",
  "sharere-core",
  "tokio",
  "tracing-subscriber",

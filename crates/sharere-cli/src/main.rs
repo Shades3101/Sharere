@@ -14,7 +14,8 @@ use sharere_core::{
     bench, default_data_dir, transfer::clean_text, AcceptMode, Direction, EndpointId, Event, Node, Settings,
     TransferInfo,
 };
-use tokio::{io::AsyncBufReadExt, sync::mpsc};
+use std::io::BufRead;
+use tokio::sync::mpsc;
 
 #[derive(Parser)]
 #[command(name = "sharere-cli", version, about = "AirDrop-style file sharing between your laptops")]
@@ -163,10 +164,12 @@ impl Prompt {
 /// away, so it can't answer a prompt that appears later.
 fn stdin_lines(wanted: Arc<AtomicBool>) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel(8);
-    tokio::spawn(async move {
-        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-        while let Ok(Some(l)) = lines.next_line().await {
-            if wanted.load(Ordering::SeqCst) && tx.send(l).await.is_err() {
+    // A plain thread, not tokio's: a read waiting on the terminal can't be
+    // interrupted, and tokio would wait for it (for Enter) before exiting.
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(l) = line else { break };
+            if wanted.load(Ordering::SeqCst) && tx.blocking_send(l).is_err() {
                 break;
             }
         }
@@ -226,8 +229,13 @@ async fn listen(node: &Node) -> Result<()> {
                 let Ok(ev) = ev else { continue };
                 match ev {
                     Event::Incoming { transfer } => {
-                        queue.retain(|p| !matches!(p, Prompt::Transfer(t) if t.id == transfer.id));
-                        queue.push_back(Prompt::Transfer(transfer));
+                        // A retry of an offer that is already waiting takes
+                        // its place, so the prompt on screen stays the one
+                        // the next answer goes to.
+                        match queue.iter_mut().find(|p| matches!(p, Prompt::Transfer(t) if t.id == transfer.id)) {
+                            Some(p) => *p = Prompt::Transfer(transfer),
+                            None => queue.push_back(Prompt::Transfer(transfer)),
+                        }
                     }
                     Event::PairCode { pair_id, peer_name, code, .. } => {
                         queue.push_back(Prompt::Pair { id: pair_id, peer_name, code });
@@ -295,26 +303,29 @@ async fn send(node: &Node, target: &str, paths: Vec<PathBuf>, text: Option<Strin
             sel
         }
     };
+    // Our own transfer id, so Ctrl-C cancels this send and nothing else
+    // (this node may be receiving from other devices at the same time).
+    let tid: sharere_core::proto::TransferId = rand::random();
+    let tid_hex = sharere_core::proto::hex(&tid);
     let n = node.clone();
-    let mut task = tokio::spawn(async move { n.send_selection(id, selection, text).await });
-    let mut transfer: Option<String> = None;
+    let mut task = tokio::spawn(async move { n.send_selection_with_id(id, selection, text, Some(tid)).await });
     let mut last = std::time::Instant::now();
     let mut interrupted = false;
     let result = loop {
         tokio::select! {
             r = &mut task => break r?,
             // Ctrl-C cancels properly, so the other device cleans up too.
-            _ = tokio::signal::ctrl_c(), if !interrupted => {
-                interrupted = true;
-                println!("Cancelling...");
-                match &transfer {
-                    Some(t) => { node.cancel(t); }
-                    None => task.abort(),
+            // A second Ctrl-C stops waiting for that.
+            _ = tokio::signal::ctrl_c() => {
+                if interrupted || !node.cancel(&tid_hex) {
+                    task.abort();
+                    bail!("stopped");
                 }
+                interrupted = true;
+                println!("Cancelling... (press Ctrl-C again to stop waiting)");
             }
             ev = events.recv() => match ev {
-                Ok(Event::Started { transfer: t }) => transfer = Some(t.id),
-                Ok(Event::Progress { done, total, .. }) if last.elapsed().as_millis() > 500 || done == total => {
+                Ok(Event::Progress { id, done, total }) if id == tid_hex && (last.elapsed().as_millis() > 500 || done == total) => {
                     last = std::time::Instant::now();
                     let speed = done as f64 / started.elapsed().as_secs_f64().max(0.001);
                     println!("  {} / {}  ({}/s)", size(done), size(total), size(speed as u64));

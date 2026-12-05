@@ -973,3 +973,30 @@ async fn restart_keeps_the_port_while_the_old_node_lets_go() {
     let second = Node::start(cfg()).await.unwrap();
     assert_eq!(loopback(&second).port(), port);
 }
+
+/// Regression (review 2): Cancel was ignored while the files were still
+/// being scanned (the transfer wasn't registered yet), and the send then
+/// went ahead.
+#[tokio::test]
+async fn cancel_while_scanning_stops_the_send() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    let src = tempfile::tempdir().unwrap();
+    for d in 0..40 {
+        let dir = src.path().join("Many").join(format!("d{d}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..500 {
+            std::fs::write(dir.join(format!("{f}.txt")), b"x").unwrap();
+        }
+    }
+    let id: proto::TransferId = [12; 16];
+    let (an, bid, paths) = (a.node.clone(), b.node.id(), vec![src.path().join("Many")]);
+    let send = tokio::spawn(async move { an.send_paths_with_id(bid, paths, id, |_| {}).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(a.node.cancel(&proto::hex(&id)), "a send being prepared can be cancelled");
+    let err = tokio::time::timeout(T, send).await.unwrap().unwrap().unwrap_err();
+    assert!(matches!(err.downcast_ref::<TransferError>(), Some(TransferError::Cancelled)), "{err:#}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!b.dl.join("Many").exists(), "nothing may arrive");
+}

@@ -29,7 +29,7 @@ use crate::{
     proto::{self, close, TransferId, DATA_STREAMS},
     shared::{Live, Shared},
     store::{PairedDevice, Store},
-    transfer::{self, ReceiveHandler, Selection},
+    transfer::{self, ReceiveHandler, Selection, Skipped, TransferError},
 };
 
 /// mDNS service name: only Sharere devices answer on `_sharere._udp.local`.
@@ -463,8 +463,44 @@ impl Node {
 
     /// Sends files/folders to a paired device and waits until done.
     pub async fn send_paths(&self, to: EndpointId, paths: &[PathBuf]) -> Result<TransferId> {
-        let selection = transfer::collect(paths)?;
-        self.send_selection(to, selection, None).await
+        self.send_paths_with_id(to, paths.to_vec(), rand::random(), |_| {}).await
+    }
+
+    /// Like [`Node::send_paths`] as transfer `id`. It can be cancelled from
+    /// the moment this is called, also while the files are being scanned;
+    /// `skipped` is told which items will be left out before sending starts.
+    pub async fn send_paths_with_id(
+        &self,
+        to: EndpointId,
+        paths: Vec<PathBuf>,
+        id: TransferId,
+        skipped: impl FnOnce(&[Skipped]),
+    ) -> Result<TransferId> {
+        let shared = &self.inner.shared;
+        let cancel = shared.begin(id, to);
+        let scan = tokio::task::spawn_blocking(move || transfer::collect(&paths));
+        let selection = tokio::select! {
+            r = scan => match r {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    shared.end(&id);
+                    return Err(e);
+                }
+                Err(e) => {
+                    shared.end(&id);
+                    return Err(e.into());
+                }
+            },
+            _ = cancel.wait() => return Err(self.cancelled_before_start(id)),
+        };
+        skipped(&selection.skipped);
+        self.send_selection_with_id(to, selection, None, Some(id)).await
+    }
+
+    fn cancelled_before_start(&self, id: TransferId) -> anyhow::Error {
+        self.inner.shared.end(&id);
+        self.inner.shared.emit(Event::Cancelled { id: proto::hex(&id) });
+        TransferError::Cancelled.into()
     }
 
     /// Sends a short text (e.g. clipboard) to a paired device.
@@ -490,13 +526,28 @@ impl Node {
         text: Option<String>,
         id: Option<TransferId>,
     ) -> Result<TransferId> {
+        // Registered from the start, so Cancel works while we wait below.
+        let id = id.unwrap_or_else(rand::random);
+        let cancel = self.inner.shared.begin(id, to);
         let Some(dev) = self.inner.store.get(&to) else {
+            self.inner.shared.end(&id);
             bail!("this device isn't paired yet — pair with it first");
         };
-        self.wait_until_nearby(to).await;
+        tokio::select! {
+            _ = self.wait_until_nearby(to) => {}
+            _ = cancel.wait() => return Err(self.cancelled_before_start(id)),
+        }
         let node = self.clone();
-        transfer::send(self.endpoint(), &self.inner.shared, move || node.addr_for(to), dev.name, selection, text, id)
-            .await
+        transfer::send(
+            self.endpoint(),
+            &self.inner.shared,
+            move || node.addr_for(to),
+            dev.name,
+            selection,
+            text,
+            Some(id),
+        )
+        .await
     }
 
     /// Accepts or declines a pending incoming transfer (hex id).

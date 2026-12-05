@@ -101,6 +101,9 @@ Measured on one Mac with both ends on the same machine, so they share the
 same CPU: about **95 MB/s** for a 1 GB file including disk writes and
 verification. That is faster than typical Wi-Fi.
 
+What was tested, what was found and fixed, and what is still untested:
+[docs/BUGCHECK.md](docs/BUGCHECK.md).
+
 ## Building from source
 
 Prerequisites: [Rust](https://rustup.rs) (stable) and the Tauri CLI

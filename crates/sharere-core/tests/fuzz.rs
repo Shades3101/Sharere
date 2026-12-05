@@ -314,11 +314,15 @@ fn tree_strategy() -> impl Strategy<Value = Vec<(String, Node_)>> {
         3 => proptest::collection::vec(any::<u8>(), 0..3000).prop_map(Node_::File),
         1 => (0usize..300_000).prop_map(|n| Node_::File((0..n).map(|i| (i * 7 + n) as u8).collect())),
     ];
-    let node = leaf.prop_recursive(3, 24, 5, |inner| {
-        proptest::collection::btree_map("[a-z0-9]{1,6}( [a-z]{1,3})?(\\.[a-z]{1,3})?", inner, 0..5)
-            .prop_map(|m| Node_::Dir(m.into_iter().collect()))
+    // Older Windows can't even create files with device names ("nul", "com1"),
+    // so the test can't build such trees there.
+    let creatable = |n: &String| !cfg!(windows) || !is_device_name(n);
+    let node = leaf.prop_recursive(3, 24, 5, move |inner| {
+        let name = "[a-z0-9]{1,6}( [a-z]{1,3})?(\\.[a-z]{1,3})?".prop_filter("creatable", creatable);
+        proptest::collection::btree_map(name, inner, 0..5).prop_map(|m| Node_::Dir(m.into_iter().collect()))
     });
-    proptest::collection::btree_map("[a-z0-9]{1,8}", node, 1..4).prop_map(|m| m.into_iter().collect())
+    let top = "[a-z0-9]{1,8}".prop_filter("creatable", creatable);
+    proptest::collection::btree_map(top, node, 1..4).prop_map(|m| m.into_iter().collect())
 }
 
 fn materialize(base: &Path, items: &[(String, Node_)]) {
@@ -455,6 +459,7 @@ fn random_trees_arrive_identical() {
 /// names are left out on purpose; the test now checks that they are reported
 /// and that nothing else goes missing with them.
 #[test]
+#[cfg_attr(windows, ignore = "older Windows can't create files with device names")]
 fn device_names_are_left_out_and_reported() {
     let rig = TreeRig::new();
     let file = |b: &[u8]| Node_::File(b.to_vec());

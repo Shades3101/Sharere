@@ -1309,9 +1309,13 @@ mod tests {
         let got = unique_name(dir.path(), &name, false, &mut HashSet::new()).unwrap();
         assert!(got.ends_with(" (1)") && got.len() <= 255, "{got}");
         // A folder that can't be checked at all (here: it is a file) is an
-        // error, not an endless search.
-        let file = dir.path().join(&name);
-        assert!(unique_name(&file, "x.txt", false, &mut HashSet::new()).is_err());
+        // error, not an endless search. (Windows reports a path through a
+        // file as "not found", so this case can't be built there.)
+        #[cfg(unix)]
+        {
+            let file = dir.path().join(&name);
+            assert!(unique_name(&file, "x.txt", false, &mut HashSet::new()).is_err());
+        }
     }
 
     #[test]

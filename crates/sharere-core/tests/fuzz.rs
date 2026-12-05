@@ -350,31 +350,134 @@ fn snapshot(base: &Path) -> Vec<(String, Option<[u8; 32]>)> {
     out
 }
 
+/// Windows device names ("prn", "con.txt", "com1"…) are the one kind of name
+/// the generator above can produce that Sharere refuses to send, because a
+/// Windows laptop could not store it. Spelled out here separately from the
+/// app's own list on purpose.
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(stem, "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+/// Relative paths of the topmost items that must be left out of a send.
+fn left_out(prefix: &str, items: &[(String, Node_)], out: &mut Vec<String>) {
+    for (name, node) in items {
+        let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        if is_device_name(name) {
+            out.push(rel);
+        } else if let Node_::Dir(children) = node {
+            left_out(&rel, children, out);
+        }
+    }
+}
+
+/// Two paired devices, for sending one tree after another.
+struct TreeRig {
+    rt: tokio::runtime::Runtime,
+    a: Peer,
+    b: Peer,
+}
+
+impl TreeRig {
+    fn new() -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let (a, b) = rt.block_on(async {
+            let a = peer("A").await;
+            let b = peer("B").await;
+            pair_up(&a.node, &b.node).await;
+            (a, b)
+        });
+        Self { rt, a, b }
+    }
+
+    /// Sends `items` from A to B and checks the outcome:
+    /// - a picked item with a device name is refused, with a hint to rename it;
+    /// - device names inside folders are left out *and reported*;
+    /// - everything else arrives byte for byte.
+    fn check(&self, items: &[(String, Node_)]) -> Result<(), TestCaseError> {
+        let src = tempfile::tempdir().unwrap();
+        materialize(src.path(), items);
+        let paths: Vec<PathBuf> = items.iter().map(|(n, _)| src.path().join(n)).collect();
+        let _ = std::fs::remove_dir_all(&self.b.dl);
+        let sent = self.rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(60), self.a.node.send_paths(self.b.node.id(), &paths))
+                .await
+                .expect("no hang")
+        });
+        let received = || if self.b.dl.exists() { snapshot(&self.b.dl) } else { vec![] };
+
+        if items.iter().any(|(n, _)| is_device_name(n)) {
+            let msg = match sent {
+                Ok(_) => String::new(),
+                Err(e) => format!("{e:#}"),
+            };
+            prop_assert!(msg.contains("Rename it first"), "expected a refusal, got {:?}", msg);
+            prop_assert_eq!(received(), vec![]);
+            return Ok(());
+        }
+        if let Err(e) = sent {
+            return Err(TestCaseError::fail(format!("send failed: {e:#}")));
+        }
+
+        let mut gone = Vec::new();
+        left_out("", items, &mut gone);
+        gone.sort();
+        let mut told: Vec<String> = transfer::collect(&paths)
+            .unwrap()
+            .skipped
+            .iter()
+            .map(|s| s.path.strip_prefix(src.path()).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        told.sort();
+        prop_assert_eq!(&told, &gone, "the list of skipped items must match what was left out");
+
+        let expected: Vec<_> = snapshot(src.path())
+            .into_iter()
+            .filter(|(rel, _)| !gone.iter().any(|g| rel == g || rel.starts_with(&format!("{g}/"))))
+            .collect();
+        prop_assert_eq!(expected, received());
+        Ok(())
+    }
+}
+
 #[test]
 fn random_trees_arrive_identical() {
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let (a, b) = rt.block_on(async {
-        let a = peer("A").await;
-        let b = peer("B").await;
-        pair_up(&a.node, &b.node).await;
-        (a, b)
-    });
+    let rig = TreeRig::new();
     let cases: u32 = std::env::var("SHARERE_TREE_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
     let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(cases));
-    runner
-        .run(&tree_strategy(), |items| {
-            let src = tempfile::tempdir().unwrap();
-            materialize(src.path(), &items);
-            let paths: Vec<PathBuf> = items.iter().map(|(n, _)| src.path().join(n)).collect();
-            let _ = std::fs::remove_dir_all(&b.dl);
-            rt.block_on(async {
-                tokio::time::timeout(Duration::from_secs(60), a.node.send_paths(b.node.id(), &paths))
-                    .await
-                    .expect("no hang")
-                    .expect("send ok");
-            });
-            prop_assert_eq!(snapshot(src.path()), snapshot(&b.dl));
-            Ok(())
-        })
-        .unwrap();
+    runner.run(&tree_strategy(), |items| rig.check(&items)).unwrap();
+}
+
+/// Found by the long fuzz run: a file called "prn" inside a folder. Such
+/// names are left out on purpose; the test now checks that they are reported
+/// and that nothing else goes missing with them.
+#[test]
+fn device_names_are_left_out_and_reported() {
+    let rig = TreeRig::new();
+    let file = |b: &[u8]| Node_::File(b.to_vec());
+    let dir = |c: Vec<(&str, Node_)>| Node_::Dir(c.into_iter().map(|(n, x)| (n.to_string(), x)).collect());
+    let top =
+        |c: Vec<(&str, Node_)>| -> Vec<(String, Node_)> { c.into_iter().map(|(n, x)| (n.to_string(), x)).collect() };
+
+    // The exact tree the fuzzer found.
+    rig.check(&top(vec![("0", dir(vec![("prn", file(b""))]))])).unwrap();
+    // Device names as files and folders, with extensions, next to normal items.
+    rig.check(&top(vec![
+        (
+            "docs",
+            dir(vec![
+                ("aux.txt", file(b"left out")),
+                ("com1", dir(vec![("inside.txt", file(b"left out too"))])),
+                ("console.txt", file(b"kept: only looks like a device name")),
+                ("sub", dir(vec![("nul", file(b"left out")), ("kept.bin", file(&[7; 5000]))])),
+            ]),
+        ),
+        ("plain.txt", file(b"kept")),
+    ]))
+    .unwrap();
+    // A picked item with a device name is refused before anything is sent.
+    rig.check(&top(vec![("lpt9", file(b"x")), ("ok.txt", file(b"y"))])).unwrap();
 }

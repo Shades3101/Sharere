@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sharere-core", "crates/sharere-cli"]
+members = ["crates/sharere-core", "crates/sharere-cli", "apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

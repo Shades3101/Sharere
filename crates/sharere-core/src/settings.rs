@@ -1,0 +1,103 @@
+//! User settings, stored as `settings.json` in the data directory.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    hello::clean_name,
+    node::{default_device_name, default_download_dir, AcceptMode, NodeConfig},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Name other devices see.
+    pub device_name: String,
+    /// Where received files go.
+    pub download_dir: PathBuf,
+    /// Ask before accepting files from paired devices.
+    pub ask_before_receiving: bool,
+    /// Be visible to other Sharere devices on this network.
+    pub visible: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            device_name: default_device_name(),
+            download_dir: default_download_dir(),
+            ask_before_receiving: false,
+            visible: true,
+        }
+    }
+}
+
+const FILE: &str = "settings.json";
+
+impl Settings {
+    /// Loads settings; missing or unreadable files give defaults.
+    pub fn load(data_dir: &Path) -> Self {
+        std::fs::read(data_dir.join(FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
+            .map(Settings::normalized)
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(data_dir)?;
+        let path = data_dir.join(FILE);
+        let tmp = data_dir.join("settings.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("saving {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Checks user-entered values.
+    pub fn validate(&self) -> Result<()> {
+        if self.device_name.trim().is_empty() {
+            bail!("the device name can't be empty");
+        }
+        if !self.download_dir.is_absolute() {
+            bail!("the download folder must be a full path");
+        }
+        Ok(())
+    }
+
+    fn normalized(mut self) -> Self {
+        self.device_name = clean_name(&self.device_name);
+        if !self.download_dir.is_absolute() {
+            self.download_dir = default_download_dir();
+        }
+        self
+    }
+
+    pub fn to_config(&self, data_dir: PathBuf) -> NodeConfig {
+        let mut c = NodeConfig::new(data_dir);
+        c.device_name = clean_name(&self.device_name);
+        c.download_dir = self.download_dir.clone();
+        c.accept_mode = if self.ask_before_receiving { AcceptMode::Ask } else { AcceptMode::Auto };
+        c.advertise = self.visible;
+        c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Settings::load(dir.path()), Settings::default());
+        let s = Settings { device_name: "Work laptop".into(), ask_before_receiving: true, ..Default::default() };
+        s.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()), s);
+        std::fs::write(dir.path().join(FILE), br#"{"device_name":"x\u0007y"}"#).unwrap();
+        let l = Settings::load(dir.path());
+        assert_eq!(l.device_name, "xy");
+        assert!(l.visible, "missing fields fall back to defaults");
+    }
+}

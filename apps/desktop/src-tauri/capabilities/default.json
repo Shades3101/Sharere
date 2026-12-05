@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Permissions for the main window: events and drag-and-drop only. File access, dialogs and clipboard go through Sharere's own Rust commands.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

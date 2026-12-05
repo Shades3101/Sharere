@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sharere</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="icon.png" alt="" width="26" height="26">
+      <span>Sharere</span>
+    </div>
+    <div class="me" id="me" title="This device">
+      <span class="dot" id="me-dot"></span>
+      <span id="me-name">Starting…</span>
+    </div>
+    <div class="top-actions">
+      <button class="icon-btn" id="btn-downloads" title="Open received files" aria-label="Open received files">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2h6.5A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5z"/></svg>
+      </button>
+      <button class="icon-btn" id="btn-settings" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <section>
+      <div class="section-head">
+        <h2>My devices</h2>
+        <span class="hint" id="drop-hint">Drag files onto a device to send them</span>
+      </div>
+      <div class="grid" id="my-devices"></div>
+      <div class="empty" id="no-devices" hidden>
+        <p class="empty-title">No devices yet</p>
+        <p>Install Sharere on your other laptop and open it on the same Wi-Fi.
+          It will show up below under <b>Nearby</b> — click <b>Pair</b> to connect them. You only do this once.</p>
+      </div>
+    </section>
+
+    <section id="nearby-section" hidden>
+      <div class="section-head"><h2>Nearby</h2><span class="hint">Sharere devices on this network you haven't paired yet</span></div>
+      <div class="list" id="nearby"></div>
+    </section>
+
+    <aside class="help" id="help" hidden>
+      <p><b>Can't see your other laptop?</b></p>
+      <ul>
+        <li>Both laptops need Sharere open and must be on the <b>same Wi-Fi</b>. Guest or public Wi-Fi often blocks devices from seeing each other.</li>
+        <li id="help-mac" hidden>On a Mac, allow Sharere in <b>System Settings › Privacy &amp; Security › Local Network</b>.</li>
+        <li id="help-win" hidden>On Windows, when asked, allow Sharere on <b>Private networks</b>, and make sure your Wi-Fi is set to <b>Private</b>, not Public.</li>
+      </ul>
+    </aside>
+
+    <section id="transfers-section" hidden>
+      <div class="section-head">
+        <h2>Transfers</h2>
+        <button class="link-btn" id="btn-clear">Clear finished</button>
+      </div>
+      <div class="transfers" id="transfers"></div>
+    </section>
+  </main>
+
+  <div class="drop-veil" id="drop-veil" aria-hidden="true"></div>
+
+  <!-- Device action menu -->
+  <div class="menu" id="device-menu" role="menu" hidden>
+    <button role="menuitem" data-action="files">Send files…</button>
+    <button role="menuitem" data-action="folders">Send a folder…</button>
+    <button role="menuitem" data-action="clipboard">Send clipboard text</button>
+    <hr>
+    <button role="menuitem" data-action="forget" class="danger">Forget this device</button>
+  </div>
+
+  <!-- Pairing -->
+  <dialog id="pair-dialog">
+    <h3 id="pair-title">Pairing</h3>
+    <p id="pair-text"></p>
+    <div class="code" id="pair-code" hidden></div>
+    <div class="actions">
+      <button class="btn" id="pair-no">Cancel</button>
+      <button class="btn primary" id="pair-yes" hidden>Codes match</button>
+    </div>
+  </dialog>
+
+  <!-- Incoming transfer (when "ask before receiving" is on) -->
+  <dialog id="incoming-dialog">
+    <h3>Incoming files</h3>
+    <p id="incoming-text"></p>
+    <div class="actions">
+      <button class="btn" id="incoming-no">Decline</button>
+      <button class="btn primary" id="incoming-yes">Accept</button>
+    </div>
+  </dialog>
+
+  <!-- Choose a device (for "Send with Sharere") -->
+  <dialog id="choose-dialog">
+    <h3>Send to which device?</h3>
+    <p id="choose-text"></p>
+    <div class="list" id="choose-list"></div>
+    <div class="actions"><button class="btn" id="choose-cancel">Cancel</button></div>
+  </dialog>
+
+  <!-- Settings -->
+  <dialog id="settings-dialog">
+    <h3>Settings</h3>
+    <form id="settings-form" method="dialog">
+      <label class="field">
+        <span>This device's name</span>
+        <input id="set-name" maxlength="64" required>
+      </label>
+      <div class="field">
+        <span>Save received files to</span>
+        <div class="row">
+          <input id="set-dir" readonly>
+          <button type="button" class="btn" id="set-dir-btn">Change…</button>
+        </div>
+      </div>
+      <label class="check"><input type="checkbox" id="set-ask"> Ask before receiving files</label>
+      <label class="check"><input type="checkbox" id="set-visible"> Visible to my devices on this network</label>
+      <label class="check"><input type="checkbox" id="set-autostart"> Open Sharere when I log in</label>
+      <p class="fine">Device ID: <code id="set-id"></code></p>
+      <div class="actions">
+        <button type="button" class="btn" id="set-cancel">Cancel</button>
+        <button type="submit" class="btn primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

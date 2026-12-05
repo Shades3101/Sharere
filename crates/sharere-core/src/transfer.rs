@@ -1294,4 +1294,40 @@ mod tests {
         let paths: Vec<_> = sel.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["README.md", "README (1).md"]);
     }
+
+    /// Regression (review #9/#41): a selection too big for one offer used to
+    /// fail only after the data was sent. It is now refused up front.
+    #[test]
+    fn oversized_offers_are_refused_before_sending() {
+        let file = |path: String| Entry { path, kind: EntryKind::File { size: 1 }, mtime: None, executable: false };
+        let many: Vec<Entry> = (0..=MAX_ENTRIES).map(|i| file(format!("d/{i}"))).collect();
+        assert!(check_offer_size(&many).is_err());
+        assert!(check_offer_size(&many[..1000]).is_ok());
+        // Few entries, but long paths that don't fit one message.
+        let long: Vec<Entry> = (0..80_000).map(|i| file(format!("{}/{i}", "x".repeat(240)))).collect();
+        let err = check_offer_size(&long).unwrap_err();
+        assert!(format!("{err:#}").contains("smaller parts"), "{err:#}");
+    }
+
+    /// Regression (review #53): text from the other device is shown in a
+    /// terminal by the CLI, so control and direction characters are removed.
+    #[test]
+    fn peer_text_is_cleaned() {
+        assert_eq!(clean_text("ok\u{1b}[2J\u{1b}]0;title\u{7}\r done"), "ok[2J]0;title done");
+        assert_eq!(clean_text("a\u{202E}fdp.exe\u{200B}"), "afdp.exe");
+        assert_eq!(clean_text("line1\nline2\tx"), "line1\nline2\tx");
+        assert_eq!(clean_text(&"é".repeat(1000)).chars().count(), 500);
+    }
+
+    /// Regression (review #49): the name of a picked "." or drive root.
+    #[test]
+    fn picked_dot_and_roots_get_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Holiday")).unwrap();
+        assert_eq!(top_name(&dir.path().join("Holiday/.")).unwrap(), "Holiday");
+        let name = dir.path().canonicalize().unwrap().file_name().unwrap().to_str().unwrap().to_string();
+        assert_eq!(top_name(&dir.path().join("Holiday/..")).unwrap(), name);
+        #[cfg(unix)]
+        assert_eq!(top_name(Path::new("/")).unwrap(), "Drive");
+    }
 }

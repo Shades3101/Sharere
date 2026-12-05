@@ -656,3 +656,201 @@ async fn receiver_problem_is_reported_to_sender() {
     assert!(format!("{err:#}").contains("download folder"), "{err:#}");
     assert!(start.elapsed() < Duration::from_secs(8), "must not retry: took {:?}", start.elapsed());
 }
+
+// ───────────── regression tests for fixes from the deep bug check ─────────────
+
+fn one_file_offer(id: proto::TransferId, name: &str, size: u64) -> Offer {
+    Offer {
+        transfer_id: id,
+        sender_name: "A".into(),
+        entries: vec![Entry { path: name.into(), kind: EntryKind::File { size }, mtime: None, executable: false }],
+        text: None,
+    }
+}
+
+/// Sends `data` as file 0 on its own data stream, then `Done`, and returns
+/// the receiver's final answer.
+async fn finish_by_hand(
+    conn: &iroh::endpoint::Connection,
+    ctl: &mut iroh::endpoint::SendStream,
+    ctl_r: &mut iroh::endpoint::RecvStream,
+    data: &[u8],
+) -> proto::Outcome {
+    use sharere_core::proto::{Done, FileHeader};
+    let mut u = conn.open_uni().await.unwrap();
+    wire::write_frame(&mut u, &FileHeader { index: 0, offset: 0, len: data.len() as u64 }).await.unwrap();
+    u.write_all(data).await.unwrap();
+    u.write_all(blake3::hash(data).as_bytes()).await.unwrap();
+    u.finish().unwrap();
+    wire::write_frame(ctl, &Done { files: 1 }).await.unwrap();
+    ctl.finish().unwrap();
+    tokio::time::timeout(T, wire::expect_frame(ctl_r)).await.unwrap().unwrap()
+}
+
+/// Waits for the next event that `pick` accepts.
+async fn next_event<R>(
+    ev: &mut tokio::sync::broadcast::Receiver<Event>,
+    mut pick: impl FnMut(Event) -> Option<R>,
+) -> R {
+    tokio::time::timeout(T, async {
+        loop {
+            if let Some(r) = pick(ev.recv().await.unwrap()) {
+                return r;
+            }
+        }
+    })
+    .await
+    .expect("event did not arrive")
+}
+
+/// Regression (review #5/#11): when the sender retried while the "Incoming"
+/// prompt was open, the second attempt replaced the first one's answer
+/// channel and both were declined. Now the newer attempt takes the prompt.
+#[tokio::test]
+async fn retried_offer_takes_over_the_open_prompt() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Ask).await;
+    pair_up(&a.node, &b.node).await;
+    let mut bev = b.node.events();
+    let id: proto::TransferId = [9; 16];
+
+    let c1 = a.node.endpoint().connect(b.node.id(), proto::ALPN).await.unwrap();
+    let (mut s1, mut r1) = c1.open_bi().await.unwrap();
+    wire::write_frame(&mut s1, &one_file_offer(id, "retried.txt", 4)).await.unwrap();
+    next_event(&mut bev, |e| matches!(e, Event::Incoming { .. }).then_some(())).await;
+
+    let c2 = a.node.endpoint().connect(b.node.id(), proto::ALPN).await.unwrap();
+    let (mut s2, mut r2) = c2.open_bi().await.unwrap();
+    wire::write_frame(&mut s2, &one_file_offer(id, "retried.txt", 4)).await.unwrap();
+    let shown = next_event(&mut bev, |e| match e {
+        Event::Incoming { transfer } => Some(transfer.id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(b.node.pending_offers().len(), 1, "one prompt per transfer");
+    assert!(b.node.respond(&shown, true));
+
+    let reply: Reply = tokio::time::timeout(T, wire::expect_frame(&mut r2)).await.unwrap().unwrap();
+    assert!(matches!(reply, Reply::Accept { ref offsets } if offsets == &[0]), "{reply:?}");
+    assert_eq!(finish_by_hand(&c2, &mut s2, &mut r2, b"good").await, proto::Outcome::Ok);
+    assert_eq!(std::fs::read(b.dl.join("retried.txt")).unwrap(), b"good");
+    // The replaced attempt was never told to go ahead.
+    let first = tokio::time::timeout(Duration::from_secs(3), wire::read_frame::<Reply>(&mut r1)).await;
+    assert!(!matches!(first, Ok(Ok(Some(Reply::Accept { .. })))), "{first:?}");
+}
+
+/// Regression (review #7): in "Ask" mode every automatic retry showed a new
+/// prompt, and an unattended receiver declined it after two minutes.
+#[tokio::test]
+async fn retry_of_accepted_transfer_does_not_ask_again() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Ask).await;
+    pair_up(&a.node, &b.node).await;
+    let mut bev = b.node.events();
+    let id: proto::TransferId = [10; 16];
+
+    let c1 = a.node.endpoint().connect(b.node.id(), proto::ALPN).await.unwrap();
+    let (mut s1, mut r1) = c1.open_bi().await.unwrap();
+    wire::write_frame(&mut s1, &one_file_offer(id, "again.txt", 5)).await.unwrap();
+    let shown = next_event(&mut bev, |e| match e {
+        Event::Incoming { transfer } => Some(transfer.id),
+        _ => None,
+    })
+    .await;
+    assert!(b.node.respond(&shown, true));
+    let reply: Reply = tokio::time::timeout(T, wire::expect_frame(&mut r1)).await.unwrap().unwrap();
+    assert!(matches!(reply, Reply::Accept { .. }), "{reply:?}");
+    // The connection is lost before any data arrives.
+    c1.close(2u32.into(), b"lost");
+    next_event(&mut bev, |e| matches!(e, Event::Failed { .. }).then_some(())).await;
+
+    // The sender's retry goes straight through, without a second prompt.
+    let c2 = a.node.endpoint().connect(b.node.id(), proto::ALPN).await.unwrap();
+    let (mut s2, mut r2) = c2.open_bi().await.unwrap();
+    wire::write_frame(&mut s2, &one_file_offer(id, "again.txt", 5)).await.unwrap();
+    let reply: Reply = tokio::time::timeout(Duration::from_secs(5), wire::expect_frame(&mut r2))
+        .await
+        .expect("a retry of an accepted transfer must not wait for the user")
+        .unwrap();
+    assert!(matches!(reply, Reply::Accept { .. }), "{reply:?}");
+    assert_eq!(finish_by_hand(&c2, &mut s2, &mut r2, b"again").await, proto::Outcome::Ok);
+    assert_eq!(std::fs::read(b.dl.join("again.txt")).unwrap(), b"again");
+    while let Ok(e) = bev.try_recv() {
+        assert!(!matches!(e, Event::Incoming { .. }), "asked twice");
+    }
+    assert!(b.node.pending_offers().is_empty());
+}
+
+/// Regression (review #14): anyone on the network can open the "hello"
+/// exchange, so it must refuse huge messages at once and drop silent
+/// connections quickly, and keep working afterwards.
+#[tokio::test]
+async fn hello_is_small_and_time_limited() {
+    use sharere_core::hello;
+    let b = peer("B", AcceptMode::Auto).await;
+    let c = peer("C", AcceptMode::Auto).await;
+    link(&c.node, &b.node);
+
+    let conn = c.node.endpoint().connect(b.node.id(), hello::ALPN).await.unwrap();
+    let (mut s, _r) = conn.open_bi().await.unwrap();
+    s.write_all(&10_000_000u32.to_be_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), conn.closed()).await.expect("an oversized hello is refused at once");
+
+    let conn = c.node.endpoint().connect(b.node.id(), hello::ALPN).await.unwrap();
+    let (mut s, _r) = conn.open_bi().await.unwrap();
+    s.write_all(&[0, 0]).await.unwrap(); // half a length prefix, then silence
+    let start = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(10), conn.closed()).await.expect("a silent peer is dropped");
+    assert!(start.elapsed() < Duration::from_secs(8), "took {:?}", start.elapsed());
+
+    // Still answers real devices.
+    pair_up(&c.node, &b.node).await;
+}
+
+/// Regression (review #60): a send of empty folders was shown as "a
+/// message" because it had no files.
+#[tokio::test]
+async fn empty_folders_are_reported_as_folders() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    let src = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(src.path().join("Empty/inner")).unwrap();
+    let mut bev = b.node.events();
+    tokio::time::timeout(T, a.node.send_paths(b.node.id(), &[src.path().join("Empty")])).await.unwrap().unwrap();
+    let info = next_event(&mut bev, |e| match e {
+        Event::Started { transfer } => Some(transfer),
+        _ => None,
+    })
+    .await;
+    assert_eq!((info.files, info.folders, info.has_text), (0, 2, false), "{info:?}");
+    assert!(b.dl.join("Empty/inner").is_dir());
+}
+
+/// Regression (review #17): when the device asking to pair went away, the
+/// other device's code prompt stayed open until it timed out.
+#[tokio::test]
+async fn pairing_prompt_closes_when_the_other_side_leaves() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    link(&a.node, &b.node);
+    let mut bev = b.node.events();
+    let (an, bid) = (a.node.clone(), b.node.id());
+    let asking = tokio::spawn(async move { an.pair(bid).await });
+    let pair_id = next_event(&mut bev, |e| match e {
+        Event::PairCode { pair_id, .. } => Some(pair_id),
+        _ => None,
+    })
+    .await;
+    asking.abort();
+    let start = std::time::Instant::now();
+    let success = next_event(&mut bev, |e| match e {
+        Event::PairFinished { pair_id: p, success, .. } if p == pair_id => Some(success),
+        _ => None,
+    })
+    .await;
+    assert!(!success);
+    assert!(start.elapsed() < Duration::from_secs(20), "took {:?}", start.elapsed());
+    assert!(!b.node.confirm_pair(&pair_id, true), "the prompt must be gone");
+    assert!(!b.node.is_paired(&a.node.id()));
+}

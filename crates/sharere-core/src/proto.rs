@@ -4,11 +4,13 @@
 //! 1. S opens a bi stream (control) and sends [`Offer`].
 //! 2. R replies [`Reply::Accept`] with per-entry resume offsets, or
 //!    [`Reply::Decline`].
-//! 3. S opens up to N uni streams. Each carries a sequence of
-//!    [`FileHeader`] frames, each followed by exactly `len` raw bytes.
-//!    Every file appears exactly once across all streams.
-//! 4. S sends [`Done`] (whole-file blake3 hashes) on the control stream.
-//! 5. R verifies, moves files into place and replies [`Outcome`].
+//!    If R already finished this exact transfer (S retried after losing
+//!    the final message) it replies [`Reply::Completed`] instead.
+//! 3. S opens up to N uni streams. Each carries a sequence of files:
+//!    a [`FileHeader`] frame, exactly `len` raw bytes, then the 32-byte
+//!    blake3 hash of the *whole* file. Every file appears exactly once.
+//! 4. S sends [`Done`] on the control stream once all streams are finished.
+//! 5. R moves the verified files into place and replies [`Outcome`].
 
 use serde::{Deserialize, Serialize};
 
@@ -16,8 +18,10 @@ pub const ALPN: &[u8] = b"sharere/send/1";
 
 /// Max size of an inline text/clipboard payload.
 pub const MAX_TEXT: usize = 64 * 1024;
-/// Max entries in one offer.
-pub const MAX_ENTRIES: usize = 1_000_000;
+/// Max entries in one offer (the encoded offer must also fit in a frame).
+pub const MAX_ENTRIES: usize = 500_000;
+/// Latest plausible modification time we accept (year 9999), in seconds.
+pub const MAX_MTIME: i64 = 253_402_300_799;
 /// Parallel data streams per transfer.
 pub const DATA_STREAMS: usize = 4;
 
@@ -77,6 +81,8 @@ pub enum Reply {
     Decline {
         reason: String,
     },
+    /// This transfer was already received in full; nothing to send.
+    Completed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,8 +94,8 @@ pub struct FileHeader {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Done {
-    /// One per entry; `None` for dirs.
-    pub hashes: Vec<Option<[u8; 32]>>,
+    /// Number of files sent (a sanity check).
+    pub files: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

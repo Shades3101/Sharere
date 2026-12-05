@@ -3,14 +3,14 @@
 use std::path::PathBuf;
 
 use serde::Serialize;
-use sharere_core::{node::parse_id, Device, EndpointId, PairedDevice, Settings};
-use tauri::{AppHandle, Manager, State};
+use sharere_core::{node::parse_id, transfer::Skipped, Device, EndpointId, PairedDevice, Settings, TransferInfo};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-use crate::state::{start_node, AppState};
+use crate::state::{apply_settings, AppState};
 
 type R<T> = Result<T, String>;
 
@@ -22,6 +22,10 @@ fn device_id(id: &str) -> R<EndpointId> {
     id.parse().map_err(|_| "unknown device".to_string())
 }
 
+fn transfer_id(id: &str) -> R<[u8; 16]> {
+    parse_id(id).ok_or_else(|| "invalid transfer id".to_string())
+}
+
 #[derive(Serialize)]
 pub struct AppInfo {
     id: String,
@@ -29,6 +33,15 @@ pub struct AppInfo {
     os: &'static str,
     settings: Settings,
     autostart: bool,
+}
+
+/// `Ok(false)` while starting, `Ok(true)` once running; `Err` if starting failed.
+#[tauri::command]
+pub async fn startup_status(state: State<'_, AppState>) -> R<bool> {
+    match state.start_error() {
+        Some(e) => Err(e),
+        None => Ok(state.node().await.is_ok()),
+    }
 }
 
 #[tauri::command]
@@ -50,6 +63,19 @@ pub async fn list_devices(state: State<'_, AppState>) -> R<Vec<Device>> {
     Ok(list)
 }
 
+/// Incoming offers waiting for an answer (the window may have opened after
+/// they arrived).
+#[tauri::command]
+pub async fn pending_offers(state: State<'_, AppState>) -> R<Vec<TransferInfo>> {
+    Ok(state.node().await?.pending_offers())
+}
+
+/// Files the app was opened with, if the window hasn't taken them yet.
+#[tauri::command]
+pub fn take_pending_paths(state: State<'_, AppState>) -> Vec<String> {
+    state.take_pending_paths()
+}
+
 #[tauri::command]
 pub async fn pair(state: State<'_, AppState>, id: String) -> R<PairedDevice> {
     let node = state.node().await?;
@@ -66,24 +92,31 @@ pub async fn forget(state: State<'_, AppState>, id: String) -> R<bool> {
     state.node().await?.forget(&device_id(&id)?).map_err(err)
 }
 
-/// Sends files/folders; resolves when the transfer ends. Passing the id of
-/// an earlier failed attempt resumes it.
+/// Sends files/folders as transfer `transfer` (an id the window chose, so
+/// it can follow it from the start; reusing a failed transfer's id resumes
+/// it). Items that will be left out are reported right away as
+/// `sharere://skipped`. Resolves when the transfer ends.
 #[tauri::command]
 pub async fn send_paths(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     paths: Vec<String>,
-    resume: Option<String>,
+    transfer: String,
 ) -> R<String> {
     let node = state.node().await?;
     let to = device_id(&id)?;
+    let tid = transfer_id(&transfer)?;
     let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let selection = tokio::task::spawn_blocking(move || sharere_core::transfer::collect(&paths))
         .await
         .map_err(err)?
         .map_err(|e| format!("{e:#}"))?;
-    let resume = resume.as_deref().and_then(parse_id);
-    node.send_selection_with_id(to, selection, None, resume)
+    if !selection.skipped.is_empty() {
+        let items: Vec<&Skipped> = selection.skipped.iter().collect();
+        let _ = app.emit("sharere://skipped", serde_json::json!({ "transfer": transfer, "items": items }));
+    }
+    node.send_selection_with_id(to, selection, None, Some(tid))
         .await
         .map(|id| sharere_core::proto::hex(&id))
         .map_err(|e| format!("{e:#}"))
@@ -111,13 +144,21 @@ pub async fn pick(app: AppHandle, folders: bool) -> R<Vec<String>> {
 }
 
 #[tauri::command]
-pub async fn send_clipboard(app: AppHandle, state: State<'_, AppState>, id: String) -> R<String> {
+pub async fn send_clipboard(app: AppHandle, state: State<'_, AppState>, id: String, transfer: String) -> R<String> {
     let text = app.clipboard().read_text().map_err(|_| "The clipboard has no text to send.".to_string())?;
     if text.trim().is_empty() {
         return Err("The clipboard has no text to send.".into());
     }
     let node = state.node().await?;
-    node.send_text(device_id(&id)?, text).await.map(|id| sharere_core::proto::hex(&id)).map_err(|e| format!("{e:#}"))
+    node.send_selection_with_id(
+        device_id(&id)?,
+        sharere_core::transfer::Selection::empty(),
+        Some(text),
+        Some(transfer_id(&transfer)?),
+    )
+    .await
+    .map(|id| sharere_core::proto::hex(&id))
+    .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -133,6 +174,11 @@ pub async fn cancel(state: State<'_, AppState>, id: String) -> R<bool> {
 #[tauri::command]
 pub async fn reveal(app: AppHandle, path: String) -> R<()> {
     app.opener().reveal_item_in_dir(path).map_err(err)
+}
+
+#[tauri::command]
+pub async fn copy_text(app: AppHandle, text: String) -> R<()> {
+    app.clipboard().write_text(text).map_err(err)
 }
 
 #[tauri::command]
@@ -155,17 +201,37 @@ pub async fn choose_folder(app: AppHandle) -> R<Option<String>> {
 #[tauri::command]
 pub async fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Settings) -> R<()> {
     settings.validate().map_err(err)?;
-    if settings == state.settings() {
+    let old = state.settings();
+    if settings == old {
         return Ok(());
     }
     settings.save(&state.data_dir).map_err(err)?;
-    start_node(&app).await.map_err(|e| format!("{e:#}"))
+    apply_settings(&app, &settings, &old).await.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
 pub async fn set_autostart(app: AppHandle, enabled: bool) -> R<()> {
     let al = app.autolaunch();
-    if enabled { al.enable() } else { al.disable() }.map_err(err)
+    if enabled {
+        // On macOS the login item records where the app is right now; a
+        // disk image or quarantine copy disappears later.
+        #[cfg(target_os = "macos")]
+        if let Ok(exe) = std::env::current_exe() {
+            let p = exe.to_string_lossy();
+            if p.starts_with("/Volumes/") || p.contains("/AppTranslocation/") {
+                return Err("Move Sharere to your Applications folder first, then turn this on.".into());
+            }
+        }
+        al.enable()
+    } else {
+        al.disable()
+    }
+    .map_err(err)
+}
+
+#[tauri::command]
+pub fn quit(app: AppHandle) {
+    app.exit(0);
 }
 
 /// Gives the window a hook to check the app is alive (and its state is managed).

@@ -2,32 +2,32 @@
 //! the protocol router.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context, Result};
 use iroh::{
     address_lookup::memory::MemoryLookup,
-    endpoint::{presets, Connection, PortmapperConfig, QuicTransportConfig, VarInt},
+    endpoint::{presets, Connection, IdleTimeout, PortmapperConfig, QuicTransportConfig, VarInt},
     protocol::{AcceptError, ProtocolHandler, Router},
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
 };
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::{
     bench,
-    events::Event,
+    events::{Event, TransferInfo},
     hello, identity, pairing,
-    proto::{self, close, TransferId},
-    shared::Shared,
+    proto::{self, close, TransferId, DATA_STREAMS},
+    shared::{Live, Shared},
     store::{PairedDevice, Store},
     transfer::{self, ReceiveHandler, Selection},
 };
@@ -37,6 +37,24 @@ pub const MDNS_SERVICE: &str = "sharere";
 /// How often paired devices that mDNS can't see are probed directly.
 const PROBE_INTERVAL: Duration = Duration::from_secs(15);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(4);
+/// At most this many hellos run at once (spoofed mDNS floods can't make us
+/// dial thousands of addresses).
+const MAX_CONCURRENT_GREETS: usize = 8;
+/// Unpaired devices we track at most (the "Nearby" list).
+const MAX_UNPAIRED_NEARBY: usize = 64;
+/// Hellos to unknown devices that may be queued at once; more are dropped.
+const MAX_PENDING_GREETS: usize = 32;
+/// Announced-but-silent devices remembered for a retry.
+const MAX_UNANSWERED: usize = 256;
+/// Every this many probe rounds, known devices are greeted again so a
+/// changed name or version shows up.
+const REFRESH_EVERY: u32 = 4;
+/// Minimum time between hellos to the same known device.
+const REGREET_INTERVAL: Duration = Duration::from_secs(10);
+/// How long a send waits for a device to show up before connecting anyway.
+const DISCOVERY_WAIT: Duration = Duration::from_secs(4);
+/// Connection-wide limit on unread incoming data.
+const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -46,12 +64,14 @@ pub struct NodeConfig {
     pub device_name: String,
     /// Per-stream QUIC receive window in bytes.
     pub stream_window: u32,
-    /// Fixed UDP port to bind (0 = any). A fixed port helps firewall rules.
+    /// UDP port to bind. 0 = a port chosen once per device and remembered,
+    /// so saved addresses stay valid across restarts.
     pub port: u16,
     /// Where received files are saved.
     pub download_dir: PathBuf,
     pub accept_mode: AcceptMode,
-    /// Announce this device on the LAN. Turn off on public Wi-Fi.
+    /// Announce this device on the LAN and talk to unknown devices. When
+    /// off, only already-paired devices are contacted.
     pub advertise: bool,
 }
 
@@ -80,8 +100,10 @@ impl NodeConfig {
 }
 
 /// Default data directory, e.g. `~/Library/Application Support/Sharere`.
+/// On Windows this is the *local* (non-roaming) app data folder, so the
+/// device identity is never copied to another PC by a roaming profile.
 pub fn default_data_dir() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("Sharere")
+    dirs::data_local_dir().or_else(dirs::data_dir).unwrap_or_else(|| PathBuf::from(".")).join("Sharere")
 }
 
 /// Default folder for received files, e.g. `~/Downloads/Sharere`.
@@ -116,7 +138,7 @@ pub struct Device {
 
 pub type DeviceMap = BTreeMap<EndpointId, Device>;
 
-/// A device we've talked to recently.
+/// A device that answered a hello recently.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Nearby {
     name: String,
@@ -142,34 +164,103 @@ struct Inner {
     nearby_tx: watch::Sender<NearbyMap>,
     devices_tx: watch::Sender<DeviceMap>,
     hello_inflight: Mutex<HashSet<EndpointId>>,
+    /// Last hello attempt per device (rate limit).
+    last_greet: Mutex<HashMap<EndpointId, Instant>>,
+    /// Devices mDNS announced but that didn't answer yet: retried by the
+    /// probe loop until they do, or mDNS says they're gone.
+    unanswered: Mutex<HashMap<EndpointId, Vec<SocketAddr>>>,
+    greet_slots: Semaphore,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Held while the node runs: one node per data folder.
+    lock: Mutex<Option<std::fs::File>>,
+}
+
+/// Takes the data folder's lock file so two Sharere processes (say the app
+/// and the command-line tool) never run with the same identity at once.
+fn lock_data_dir(dir: &Path) -> Result<std::fs::File> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .with_context(|| format!("opening {}", dir.join("lock").display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => bail!(
+            "Sharere is already running on this computer with the same data folder ({}). \
+             Quit the other copy first (or use --data-dir for a separate test identity).",
+            dir.display()
+        ),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).context("locking the data folder"),
+    }
+}
+
+/// The device's UDP port: chosen once at random and remembered.
+fn persistent_port(dir: &Path) -> u16 {
+    let path = dir.join("port");
+    if let Some(p) = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u16>().ok()) {
+        if p >= 1024 {
+            return p;
+        }
+    }
+    let p = 20000 + (rand::random::<u16>() % 40000);
+    let _ = std::fs::write(&path, p.to_string());
+    p
 }
 
 impl Node {
     pub async fn start(config: NodeConfig) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir).with_context(|| format!("creating {}", config.data_dir.display()))?;
+        let lock = lock_data_dir(&config.data_dir)?;
         let secret_key = identity::load_or_create(&config.data_dir)?;
-        Self::start_with_key(config, secret_key).await
+        Self::start_inner(config, secret_key, lock).await
     }
 
     pub async fn start_with_key(config: NodeConfig, secret_key: SecretKey) -> Result<Self> {
+        std::fs::create_dir_all(&config.data_dir).with_context(|| format!("creating {}", config.data_dir.display()))?;
+        let lock = lock_data_dir(&config.data_dir)?;
+        Self::start_inner(config, secret_key, lock).await
+    }
+
+    async fn start_inner(config: NodeConfig, secret_key: SecretKey, lock: std::fs::File) -> Result<Self> {
         let store = Arc::new(Store::open(&config.data_dir)?);
         let transport = QuicTransportConfig::builder()
             .stream_receive_window(VarInt::from_u32(config.stream_window))
+            // Bound what one peer can make us buffer: a connection-wide
+            // window and only the streams our protocols actually use.
+            .receive_window(VarInt::from_u32(CONNECTION_WINDOW.max(config.stream_window)))
+            .max_concurrent_bidi_streams(VarInt::from_u32(2))
+            .max_concurrent_uni_streams(VarInt::from_u32(DATA_STREAMS as u32 + 2))
             .send_window(config.stream_window as u64 * 8)
+            // Notice a vanished peer (crash, sleep, Wi-Fi gone) within ~15 s.
+            .max_idle_timeout(IdleTimeout::try_from(Duration::from_secs(15)).ok())
+            .keep_alive_interval(Duration::from_secs(4))
             .build();
 
-        let mut builder = Endpoint::builder(presets::Minimal)
-            .secret_key(secret_key)
-            // Phase 1 is LAN-only: no relays, no gateway probing.
-            .relay_mode(RelayMode::Disabled)
-            .portmapper_config(PortmapperConfig::Disabled)
-            .transport_config(transport);
-        if config.port != 0 {
-            builder =
-                builder.bind_addr(SocketAddr::from(([0, 0, 0, 0], config.port))).context("invalid bind address")?;
-        }
-        let endpoint = builder.bind().await.context("binding network endpoint")?;
+        let builder = |port: u16| -> Result<iroh::endpoint::Builder> {
+            let mut b = Endpoint::builder(presets::Minimal)
+                .secret_key(secret_key.clone())
+                // Phase 1 is LAN-only: no relays, no gateway probing.
+                .relay_mode(RelayMode::Disabled)
+                .portmapper_config(PortmapperConfig::Disabled)
+                .transport_config(transport.clone());
+            if port != 0 {
+                b = b
+                    .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))
+                    .context("invalid bind address")?
+                    .bind_addr(SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)))
+                    .context("invalid bind address")?;
+            }
+            Ok(b)
+        };
+        let port = if config.port != 0 { config.port } else { persistent_port(&config.data_dir) };
+        let endpoint = match builder(port)?.bind().await {
+            Ok(e) => e,
+            Err(e) => {
+                warn!(port, "couldn't use the usual port ({e}); using a random one");
+                builder(0)?.bind().await.context("binding network endpoint")?
+            }
+        };
 
         // Saved addresses of paired devices, tried when mDNS is blocked.
         let memory = MemoryLookup::new();
@@ -187,12 +278,11 @@ impl Node {
             .context("starting LAN discovery (mDNS)")?;
         lookup.add(mdns.clone());
 
-        let me = hello::Hello::local(&config.device_name);
-        cleanup_stale_partials(&config.download_dir);
+        transfer::cleanup_stale_partials(&config.download_dir);
         let my_id = endpoint.id();
         let shared = Shared::new(config);
         let router = Router::builder(endpoint)
-            .accept(hello::ALPN, hello::HelloHandler::new(me))
+            .accept(hello::ALPN, hello::HelloHandler::new(shared.clone()))
             .accept(pairing::ALPN, pairing::PairHandler { shared: shared.clone(), store: store.clone(), my_id })
             .accept(proto::ALPN, PairedOnly { store: store.clone(), inner: ReceiveHandler::new(shared.clone()) })
             .accept(bench::ALPN, PairedOnly { store: store.clone(), inner: bench::BenchHandler })
@@ -207,7 +297,11 @@ impl Node {
                 nearby_tx: watch::channel(NearbyMap::new()).0,
                 devices_tx: watch::channel(DeviceMap::new()).0,
                 hello_inflight: Mutex::new(HashSet::new()),
+                last_greet: Mutex::new(HashMap::new()),
+                unanswered: Mutex::new(HashMap::new()),
+                greet_slots: Semaphore::new(MAX_CONCURRENT_GREETS),
                 tasks: Mutex::new(Vec::new()),
+                lock: Mutex::new(Some(lock)),
             }),
         };
         node.rebuild_devices();
@@ -215,6 +309,7 @@ impl Node {
             tokio::spawn(node.clone().run_discovery(mdns)),
             tokio::spawn(node.clone().run_device_view()),
             tokio::spawn(node.clone().run_probe()),
+            tokio::spawn(node.clone().run_housekeeping()),
         ];
         node.inner.tasks.lock().unwrap().extend(tasks);
         info!(id = %node.id(), "node started");
@@ -229,13 +324,34 @@ impl Node {
         self.inner.router.endpoint()
     }
 
+    /// Settings the node was started with (see [`Node::device_name`] for
+    /// the current name).
     pub fn config(&self) -> &NodeConfig {
         &self.inner.shared.config
+    }
+
+    pub fn device_name(&self) -> String {
+        self.inner.shared.device_name()
+    }
+
+    pub fn download_dir(&self) -> PathBuf {
+        self.inner.shared.download_dir()
+    }
+
+    /// Applies name, download folder and accept mode without a restart.
+    pub fn update_settings(&self, device_name: String, download_dir: PathBuf, accept_mode: AcceptMode) {
+        self.inner.shared.set_live(Live { device_name, download_dir, accept_mode });
     }
 
     /// Transfer and pairing events.
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.inner.shared.events.subscribe()
+    }
+
+    /// Incoming offers still waiting for an answer (for a UI that opened
+    /// after they arrived).
+    pub fn pending_offers(&self) -> Vec<TransferInfo> {
+        self.inner.shared.pending_offers()
     }
 
     /// Live device list: paired devices plus nearby unpaired ones.
@@ -262,13 +378,21 @@ impl Node {
         self.inner.memory.add_endpoint_info(ip_addr(id, addrs));
     }
 
-    /// Best known address for `id`: current mDNS addresses if we have them,
-    /// otherwise just the ID (iroh then asks the address lookups).
+    /// Best known address for `id`: current addresses if it answered
+    /// recently, otherwise just the ID (iroh then asks the address lookups:
+    /// mDNS and saved addresses).
     pub fn addr_for(&self, id: EndpointId) -> EndpointAddr {
         match self.inner.nearby_tx.borrow().get(&id) {
             Some(d) if !d.addrs.is_empty() => ip_addr(id, &d.addrs),
             _ => EndpointAddr::from(id),
         }
+    }
+
+    /// Right after start-up, give discovery a moment to find `id` before
+    /// connecting, so we use its current address.
+    async fn wait_until_nearby(&self, id: EndpointId) {
+        let mut rx = self.inner.nearby_tx.subscribe();
+        let _ = tokio::time::timeout(DISCOVERY_WAIT, rx.wait_for(|m| m.contains_key(&id))).await;
     }
 
     // ── pairing ──
@@ -279,6 +403,7 @@ impl Node {
         if with == self.id() {
             bail!("can't pair with yourself");
         }
+        self.wait_until_nearby(with).await;
         let dev = pairing::pair(self.endpoint(), &self.inner.shared, &self.inner.store, self.addr_for(with)).await?;
         self.after_pairing(&dev);
         Ok(dev)
@@ -292,11 +417,13 @@ impl Node {
         }
     }
 
-    /// Removes a paired device. It can no longer send to this device.
+    /// Removes a paired device. It can no longer send to this device, and
+    /// anything it is sending right now is stopped.
     pub fn forget(&self, id: &EndpointId) -> Result<bool> {
         let removed = self.inner.store.remove(id)?;
         if removed {
             self.inner.memory.remove_endpoint_info(*id);
+            self.inner.shared.drop_peer(id);
             self.inner.shared.emit(Event::PairedChanged);
         }
         Ok(removed)
@@ -320,8 +447,7 @@ impl Node {
 
     /// Sends a short text (e.g. clipboard) to a paired device.
     pub async fn send_text(&self, to: EndpointId, text: String) -> Result<TransferId> {
-        let empty = Selection { entries: vec![], sources: vec![], skipped: vec![] };
-        self.send_selection(to, empty, Some(text)).await
+        self.send_selection(to, Selection::empty(), Some(text)).await
     }
 
     pub async fn send_selection(
@@ -333,8 +459,8 @@ impl Node {
         self.send_selection_with_id(to, selection, text, None).await
     }
 
-    /// Like [`Node::send_selection`], reusing `id` so the receiver resumes
-    /// from any partial files left by an interrupted attempt.
+    /// Like [`Node::send_selection`] with a chosen transfer id. Reusing the
+    /// id of an interrupted transfer resumes it.
     pub async fn send_selection_with_id(
         &self,
         to: EndpointId,
@@ -345,7 +471,10 @@ impl Node {
         let Some(dev) = self.inner.store.get(&to) else {
             bail!("this device isn't paired yet — pair with it first");
         };
-        transfer::send(self.endpoint(), &self.inner.shared, self.addr_for(to), dev.name, selection, text, id).await
+        self.wait_until_nearby(to).await;
+        let node = self.clone();
+        transfer::send(self.endpoint(), &self.inner.shared, move || node.addr_for(to), dev.name, selection, text, id)
+            .await
     }
 
     /// Accepts or declines a pending incoming transfer (hex id).
@@ -370,27 +499,74 @@ impl Node {
             Err(_) => debug!("shutdown timed out; closing anyway"),
             Ok(Ok(())) => {}
         }
+        // Free the data folder for whoever runs next.
+        self.inner.lock.lock().unwrap().take();
     }
 
     // ── device discovery ──
 
-    /// Says hello to a device and records it as nearby.
+    /// Should we talk to this (unauthenticated) device at all?
+    fn may_contact(&self, id: &EndpointId) -> bool {
+        if self.inner.store.is_paired(id) {
+            return true;
+        }
+        if !self.config().advertise {
+            return false; // hidden: never introduce ourselves to strangers
+        }
+        let nearby = self.inner.nearby_tx.borrow();
+        nearby.contains_key(id)
+            || nearby.keys().filter(|k| !self.inner.store.is_paired(k)).count() < MAX_UNPAIRED_NEARBY
+    }
+
+    /// Says hello to a device (proving who it is) and records it as nearby
+    /// with the addresses that worked.
     async fn greet(&self, id: EndpointId, addrs: Vec<SocketAddr>, probed: bool) -> bool {
-        if !self.inner.hello_inflight.lock().unwrap().insert(id) {
+        if !self.may_contact(&id) {
             return false;
         }
-        let addr = if addrs.is_empty() { EndpointAddr::from(id) } else { ip_addr(id, &addrs) };
-        let res =
-            tokio::time::timeout(HELLO_TIMEOUT, hello::query(self.endpoint(), addr, &self.config().device_name)).await;
+        let paired = self.inner.store.is_paired(&id);
+        {
+            let mut last = self.inner.last_greet.lock().unwrap();
+            if last.get(&id).is_some_and(|t| t.elapsed() < REGREET_INTERVAL) {
+                // Greeted moments ago: fine if nothing changed, otherwise
+                // the caller queues a retry.
+                return self.inner.nearby_tx.borrow().get(&id).is_some_and(|n| n.addrs == addrs);
+            }
+            let mut inflight = self.inner.hello_inflight.lock().unwrap();
+            // Strangers can't queue unlimited hellos (spoofed mDNS floods).
+            if (!paired && inflight.len() >= MAX_PENDING_GREETS) || !inflight.insert(id) {
+                return false;
+            }
+            last.insert(id, Instant::now());
+            if last.len() > 4096 {
+                last.retain(|_, t| t.elapsed() < REGREET_INTERVAL);
+            }
+        }
+        let res = {
+            let Ok(_slot) = self.inner.greet_slots.acquire().await else {
+                self.inner.hello_inflight.lock().unwrap().remove(&id);
+                return false;
+            };
+            let addr = if addrs.is_empty() { EndpointAddr::from(id) } else { ip_addr(id, &addrs) };
+            tokio::time::timeout(HELLO_TIMEOUT, hello::query(self.endpoint(), addr, &self.device_name())).await
+        };
         self.inner.hello_inflight.lock().unwrap().remove(&id);
         match res {
             Ok(Ok(h)) => {
                 debug!(%id, name = %h.name, probed, "device is reachable");
+                self.inner.unanswered.lock().unwrap().remove(&id);
+                // Only addresses proven by an authenticated hello are saved.
                 if let Err(e) = self.inner.store.seen(&id, Some(&h.name), &addrs) {
                     warn!("updating paired device: {e:#}");
                 }
-                self.inner.nearby_tx.send_modify(|m| {
-                    m.insert(id, Nearby { name: h.name, os: h.os, version: h.version, addrs, probed });
+                self.inner.nearby_tx.send_if_modified(|m| {
+                    let new = Nearby { name: h.name, os: h.os, version: h.version, addrs, probed };
+                    if m.get(&id) == Some(&new) {
+                        false
+                    } else {
+                        m.insert(id, new);
+                        true
+                    }
                 });
                 true
             }
@@ -405,37 +581,42 @@ impl Node {
         }
     }
 
+    /// Remembers a device that was announced but didn't answer, for a retry.
+    fn queue_retry(&self, id: EndpointId, addrs: Vec<SocketAddr>) {
+        let mut u = self.inner.unanswered.lock().unwrap();
+        if u.len() < MAX_UNANSWERED || u.contains_key(&id) || self.inner.store.is_paired(&id) {
+            u.insert(id, addrs);
+        }
+    }
+
     async fn run_discovery(self, mdns: MdnsAddressLookup) {
         let mut events = mdns.subscribe().await;
         while let Some(event) = events.next().await {
             match event {
                 DiscoveryEvent::Discovered { endpoint_info, .. } => {
                     let id = endpoint_info.endpoint_id;
-                    if id == self.id() {
+                    if id == self.id() || !self.may_contact(&id) {
                         continue;
                     }
                     let addrs = with_loopback(endpoint_info.ip_addrs().copied().collect(), &self.local_addrs());
-                    let updated = self.inner.nearby_tx.send_if_modified(|m| match m.get_mut(&id) {
-                        Some(d) if d.addrs != addrs || d.probed => {
-                            d.addrs = addrs.clone();
-                            d.probed = false;
-                            true
-                        }
-                        _ => false,
-                    });
-                    if updated {
-                        let _ = self.inner.store.seen(&id, None, &addrs);
-                    }
-                    if self.inner.nearby_tx.borrow().contains_key(&id) {
+                    // New device, or a known one announcing new addresses
+                    // (it restarted, maybe renamed): say hello. mDNS isn't
+                    // authenticated, so addresses are only trusted once the
+                    // hello over them succeeds.
+                    let known = self.inner.nearby_tx.borrow().get(&id).map(|n| n.addrs.clone());
+                    if known.as_ref() == Some(&addrs) {
                         continue;
                     }
                     let node = self.clone();
                     tokio::spawn(async move {
-                        node.greet(id, addrs, false).await;
+                        if !node.greet(id, addrs.clone(), false).await {
+                            node.queue_retry(id, addrs);
+                        }
                     });
                 }
                 DiscoveryEvent::Expired { endpoint_id } => {
                     debug!(%endpoint_id, "mDNS expired");
+                    self.inner.unanswered.lock().unwrap().remove(&endpoint_id);
                     self.inner.nearby_tx.send_if_modified(|m| m.remove(&endpoint_id).is_some());
                 }
                 _ => {}
@@ -443,26 +624,69 @@ impl Node {
         }
     }
 
-    /// Finds paired devices that mDNS can't see (multicast blocked, etc.) by
-    /// trying their saved addresses directly.
+    /// Re-checks devices that mDNS can't see or that didn't answer yet:
+    /// paired devices at their saved addresses (mDNS blocked), and announced
+    /// devices whose first hello failed (e.g. a firewall prompt was open).
     async fn run_probe(self) {
+        let mut round = 0u32;
         loop {
             tokio::time::sleep(PROBE_INTERVAL).await;
+            round = round.wrapping_add(1);
+            let refresh = round.is_multiple_of(REFRESH_EVERY);
             let nearby = self.inner.nearby_tx.borrow().clone();
+            // Forgotten devices found by probing drop out.
+            self.inner.nearby_tx.send_if_modified(|m| {
+                let before = m.len();
+                m.retain(|id, n| !n.probed || self.inner.store.is_paired(id));
+                m.len() != before
+            });
+            let mut checks = tokio::task::JoinSet::new();
             for dev in self.inner.store.list() {
+                let node = self.clone();
                 match nearby.get(&dev.id) {
-                    Some(n) if !n.probed => continue, // mDNS has it
-                    Some(_) => {
-                        if !self.greet(dev.id, dev.last_addrs.clone(), true).await {
-                            self.inner.nearby_tx.send_if_modified(|m| m.remove(&dev.id).is_some());
+                    // mDNS has it: just refresh its name now and then.
+                    Some(n) if !n.probed => {
+                        if refresh {
+                            let addrs = n.addrs.clone();
+                            checks.spawn(async move {
+                                node.greet(dev.id, addrs, false).await;
+                            });
                         }
                     }
-                    None if !dev.last_addrs.is_empty() => {
-                        self.greet(dev.id, dev.last_addrs.clone(), true).await;
+                    // Found by probing earlier: still there?
+                    Some(_) => {
+                        checks.spawn(async move {
+                            if !node.greet(dev.id, dev.last_addrs.clone(), true).await {
+                                node.inner.nearby_tx.send_if_modified(|m| m.remove(&dev.id).is_some());
+                            }
+                        });
                     }
-                    None => {}
+                    // Not seen: try where it was last (or let iroh look it up).
+                    None => {
+                        checks.spawn(async move {
+                            node.greet(dev.id, dev.last_addrs.clone(), true).await;
+                        });
+                    }
                 }
             }
+            let retry: Vec<(EndpointId, Vec<SocketAddr>)> =
+                self.inner.unanswered.lock().unwrap().iter().map(|(k, v)| (*k, v.clone())).collect();
+            for (id, addrs) in retry {
+                let node = self.clone();
+                checks.spawn(async move {
+                    node.greet(id, addrs, false).await;
+                });
+            }
+            while checks.join_next().await.is_some() {}
+        }
+    }
+
+    /// Hourly: clear out stale partial downloads.
+    async fn run_housekeeping(self) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            let dir = self.download_dir();
+            let _ = tokio::task::spawn_blocking(move || transfer::cleanup_stale_partials(&dir)).await;
         }
     }
 
@@ -580,19 +804,6 @@ pub fn parse_id(hex: &str) -> Option<TransferId> {
     Some(out)
 }
 
-/// Deletes partial downloads untouched for 7 days.
-fn cleanup_stale_partials(download_dir: &std::path::Path) {
-    let Ok(dir) = std::fs::read_dir(download_dir.join(transfer::PARTIAL_DIR)) else { return };
-    let week = Duration::from_secs(7 * 24 * 3600);
-    for e in dir.flatten() {
-        let old =
-            e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week);
-        if old {
-            let _ = std::fs::remove_dir_all(e.path());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,5 +823,25 @@ mod tests {
         assert_eq!(parse_id(&crate::proto::hex(&id)), Some(id));
         assert_eq!(parse_id("zz"), None);
         assert_eq!(parse_id(&"g".repeat(32)), None);
+    }
+
+    #[test]
+    fn port_is_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = persistent_port(dir.path());
+        assert!(p >= 20000);
+        assert_eq!(persistent_port(dir.path()), p);
+    }
+
+    #[tokio::test]
+    async fn second_node_on_same_data_dir_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::new(dir.path().to_path_buf());
+        c.download_dir = dir.path().join("dl");
+        let a = Node::start(c.clone()).await.unwrap();
+        let err = Node::start(c.clone()).await.err().expect("second node must be refused");
+        assert!(format!("{err:#}").contains("already running"), "{err:#}");
+        a.shutdown().await;
+        Node::start(c).await.expect("free again after the first one stops").shutdown().await;
     }
 }

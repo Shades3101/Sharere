@@ -196,3 +196,11 @@ code { font-family: ui-monospace, Menlo, Consolas, monospace; -webkit-user-selec
   .hint { display: none; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
 }
+
+/* ── additions ── */
+.banner { margin-top: 16px; padding: 12px 14px; border-radius: 12px; background: color-mix(in srgb, var(--danger) 14%, var(--surface)); color: var(--text); border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border)); -webkit-user-select: text; user-select: text; }
+.btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.btn.quit { margin-right: auto; color: var(--danger); }
+textarea { width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--bg); color: var(--text); font: inherit; resize: vertical; -webkit-user-select: text; user-select: text; }
+.row-actions { display: flex; gap: 6px; flex: none; }
+.row-actions:empty { display: none; }

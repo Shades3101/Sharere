@@ -23,7 +23,16 @@ const WINDOWS_RESERVED: &[&str] = &[
 
 /// Characters forbidden in file names on at least one supported OS.
 fn is_forbidden_char(c: char) -> bool {
-    matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
+    matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() || is_deceptive(c)
+}
+
+/// Invisible formatting characters that can disguise a name — e.g. a
+/// right-to-left override makes "invoice\u{202E}fdp.exe" display as
+/// "invoiceexe.pdf". Never legitimately needed in a file or device name.
+pub fn is_deceptive(c: char) -> bool {
+    matches!(c,
+        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' |
+        '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
 /// Validates one path component (a single file or folder name).
@@ -87,9 +96,12 @@ pub fn safe_relative(path: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Case-insensitive key used to detect collisions on macOS/Windows.
+/// Key used to detect names that are "the same file" on macOS/Windows:
+/// case-insensitive, and Unicode-normalized (macOS treats "é" written as
+/// one character or as "e" + accent as the same name).
 pub fn collision_key(path: &str) -> String {
-    path.to_lowercase()
+    use unicode_normalization::UnicodeNormalization;
+    path.nfc().collect::<String>().to_lowercase()
 }
 
 /// Validates a whole set of entries: each path must be safe, unique
@@ -185,6 +197,15 @@ mod tests {
         assert!(check_entries([("a.txt", false), ("A.TXT", false)]).is_err());
         assert!(check_entries([("a", false), ("a/b", false)]).is_err());
         assert!(check_entries([("x", false), ("x", false)]).is_err());
+        // "Café" precomposed vs. decomposed is the same name on macOS.
+        assert!(check_entries([("Caf\u{e9}.txt", false), ("Cafe\u{301}.txt", false)]).is_err());
+    }
+
+    #[test]
+    fn rejects_disguised_names() {
+        assert!(safe_relative("invoice\u{202E}fdp.exe").is_err());
+        assert!(safe_relative("a\u{200B}b").is_err());
+        assert!(safe_relative("\u{FEFF}x").is_err());
     }
 
     proptest::proptest! {

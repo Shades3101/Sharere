@@ -27,6 +27,7 @@
   </header>
 
   <main>
+    <div class="banner" id="fatal" hidden></div>
     <section>
       <div class="section-head">
         <h2>My devices</h2>
@@ -103,6 +104,26 @@
     <div class="actions"><button class="btn" id="choose-cancel">Cancel</button></div>
   </dialog>
 
+  <!-- Generic confirmation -->
+  <dialog id="confirm-dialog">
+    <h3 id="confirm-title"></h3>
+    <p id="confirm-text"></p>
+    <div class="actions">
+      <button class="btn" id="confirm-no">Cancel</button>
+      <button class="btn danger" id="confirm-yes">OK</button>
+    </div>
+  </dialog>
+
+  <!-- Received text that couldn't be copied automatically -->
+  <dialog id="text-dialog">
+    <h3 id="text-title">Text received</h3>
+    <textarea id="text-body" readonly rows="6"></textarea>
+    <div class="actions">
+      <button class="btn" id="text-close">Close</button>
+      <button class="btn primary" id="text-copy">Copy</button>
+    </div>
+  </dialog>
+
   <!-- Settings -->
   <dialog id="settings-dialog">
     <h3>Settings</h3>
@@ -123,6 +144,7 @@
       <label class="check"><input type="checkbox" id="set-autostart"> Open Sharere when I log in</label>
       <p class="fine">Device ID: <code id="set-id"></code></p>
       <div class="actions">
+        <button type="button" class="btn quit" id="set-quit">Quit Sharere</button>
         <button type="button" class="btn" id="set-cancel">Cancel</button>
         <button type="submit" class="btn primary">Save</button>
       </div>

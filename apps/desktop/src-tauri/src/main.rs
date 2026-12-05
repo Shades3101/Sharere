@@ -5,17 +5,34 @@ mod commands;
 mod state;
 mod tray;
 
+use std::path::Path;
+
 use tauri::{Emitter, Manager, WindowEvent};
-use tauri_plugin_autostart::MacosLauncher;
 
 use crate::state::{show_window, start_node, AppState};
 
 /// Passed by the login item so the app starts in the tray.
 const HIDDEN_ARG: &str = "--hidden";
 
-/// File paths given on the command line ("Send with Sharere").
-fn path_args(args: &[String]) -> Vec<String> {
-    args.iter().skip(1).filter(|a| !a.starts_with("--") && std::path::Path::new(a).exists()).cloned().collect()
+/// File paths given on the command line ("Send with Sharere"), resolved
+/// against the folder the launch happened in.
+fn path_args(args: &[String], cwd: &Path) -> Vec<String> {
+    args.iter()
+        .skip(1)
+        .filter(|a| !a.starts_with("--"))
+        .map(|a| cwd.join(a))
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Queues paths for sending and tells the window (which may not be
+/// listening yet — it also asks for them when it starts).
+fn hand_over_paths(app: &tauri::AppHandle, paths: Vec<String>) {
+    if !paths.is_empty() {
+        app.state::<AppState>().add_pending_paths(paths);
+        let _ = app.emit("sharere://send-request", ());
+    }
 }
 
 fn main() {
@@ -28,29 +45,28 @@ fn main() {
 
     let data_dir = std::env::var_os("SHARERE_DATA_DIR").map(Into::into).unwrap_or_else(sharere_core::default_data_dir);
 
-    tauri::Builder::default()
+    let autostart = tauri_plugin_autostart::Builder::new().args([HIDDEN_ARG]);
+    #[cfg(target_os = "macos")]
+    let autostart = autostart.macos_launcher(tauri_plugin_autostart::MacosLauncher::LaunchAgent);
+
+    let app = tauri::Builder::default()
         // Must be first: a second launch hands its arguments to the running app.
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
             show_window(app);
-            let paths = path_args(&argv);
-            if !paths.is_empty() {
-                let _ = app.emit("sharere://send-request", paths);
-            }
+            hand_over_paths(app, path_args(&argv, Path::new(&cwd)));
         }))
         .plugin(tauri_plugin_notification::init())
-        .plugin(
-            tauri_plugin_autostart::Builder::new()
-                .args([HIDDEN_ARG])
-                .macos_launcher(MacosLauncher::LaunchAgent)
-                .build(),
-        )
+        .plugin(autostart.build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::new(data_dir))
         .invoke_handler(tauri::generate_handler![
+            commands::startup_status,
             commands::app_info,
             commands::list_devices,
+            commands::pending_offers,
+            commands::take_pending_paths,
             commands::pair,
             commands::confirm_pair,
             commands::forget,
@@ -60,10 +76,12 @@ fn main() {
             commands::respond,
             commands::cancel,
             commands::reveal,
+            commands::copy_text,
             commands::open_downloads,
             commands::choose_folder,
             commands::save_settings,
             commands::set_autostart,
+            commands::quit,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -75,15 +93,11 @@ fn main() {
                     let _ = w.hide();
                 }
             }
-            let initial = path_args(&args);
+            let cwd = std::env::current_dir().unwrap_or_default();
+            hand_over_paths(&handle, path_args(&args, &cwd));
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = start_node(&handle).await {
                     tracing::error!("couldn't start Sharere: {e:#}");
-                    let _ = handle.emit("sharere://fatal", format!("{e:#}"));
-                    return;
-                }
-                if !initial.is_empty() {
-                    let _ = handle.emit("sharere://send-request", initial);
                 }
             });
             Ok(())
@@ -95,6 +109,15 @@ fn main() {
                 let _ = window.hide();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Sharere");
+        .build(tauri::generate_context!())
+        .expect("error while starting Sharere");
+
+    app.run(|_app, _event| {
+        // macOS: clicking the Dock icon (or opening the app again) brings
+        // the hidden window back.
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = _event {
+            show_window(_app);
+        }
+    });
 }

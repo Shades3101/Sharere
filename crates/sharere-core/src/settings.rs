@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -48,11 +48,7 @@ impl Settings {
 
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         std::fs::create_dir_all(data_dir)?;
-        let path = data_dir.join(FILE);
-        let tmp = data_dir.join("settings.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("saving {}", path.display()))?;
-        Ok(())
+        crate::store::write_atomic(&data_dir.join(FILE), &serde_json::to_vec_pretty(self)?)
     }
 
     /// Checks user-entered values.

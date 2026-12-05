@@ -13,12 +13,14 @@ const state = {
   info: null,
   devices: [],
   transfers: new Map(),   // id -> transfer view model
+  rows: new Map(),        // id -> { el, title, sub, bar, actions, key }
   sendPaths: new Map(),   // transfer id -> { device, paths } for "Try again"
-  pendingSends: [],       // sends started but not yet given an id
   incoming: [],           // queue of incoming offers awaiting a decision
   pair: null,             // current pairing dialog state
+  cancelledPairs: new Set(), // peers whose pairing the user cancelled while connecting
   menuDevice: null,
-  sawDevicesAt: 0,
+  choosing: null,         // paths waiting for "send to which device?"
+  startedAt: Date.now(),
 };
 
 // ───────────────────────── helpers ─────────────────────────
@@ -70,24 +72,52 @@ function duration(s) {
   return `${(s / 3600).toFixed(1)} h`;
 }
 
+function newId() {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+const baseName = (p) => p.split(/[\\/]/).filter(Boolean).pop() || p;
+
 const OS_NAME = { macos: "Mac", windows: "Windows", linux: "Linux" };
 const osName = (os) => OS_NAME[os] || os || "";
 
 function describe(t) {
-  if (t.files === 0 && t.has_text) return "a message";
-  if (t.files === 1 && t.names.length === 1) return `“${t.names[0]}”`;
-  const shown = t.names.slice(0, 2).join(", ");
-  return `${t.files} files${shown ? ` (${shown}${t.names.length > 2 ? ", …" : ""})` : ""}`;
+  const files = t.files || 0, folders = t.folders || 0, names = t.names || [];
+  if (files === 0 && folders === 0) return t.has_text ? "a message" : "nothing";
+  if (names.length === 1) {
+    if (files === 1 && folders === 0) return `“${names[0]}”`;
+    return files ? `“${names[0]}” (${files} file${files === 1 ? "" : "s"})` : `the folder “${names[0]}”`;
+  }
+  const shown = names.slice(0, 2).join(", ");
+  const what = files ? `${files} file${files === 1 ? "" : "s"}` : `${folders} folders`;
+  return `${what}${shown ? ` (${shown}${names.length > 2 ? ", …" : ""})` : ""}`;
 }
 
 function toast(msg, kind = "") {
   const el = h("div", { class: `toast ${kind}`, text: msg });
   $("toasts").append(el);
-  setTimeout(() => el.remove(), kind === "error" ? 7000 : 4000);
+  setTimeout(() => el.remove(), kind === "error" ? 8000 : 4500);
 }
 
 function errText(e) {
   return typeof e === "string" ? e : (e && e.message) || String(e);
+}
+
+/** In-app confirmation (window.confirm doesn't work inside the app window). */
+function ask(title, text, okLabel = "OK") {
+  return new Promise((resolve) => {
+    const dlg = $("confirm-dialog");
+    $("confirm-title").textContent = title;
+    $("confirm-text").textContent = text;
+    $("confirm-yes").textContent = okLabel;
+    const done = (v) => { dlg.close(); $("confirm-yes").onclick = $("confirm-no").onclick = null; resolve(v); };
+    $("confirm-yes").onclick = () => done(true);
+    $("confirm-no").onclick = () => done(false);
+    dlg.oncancel = (e) => { e.preventDefault(); done(false); };
+    dlg.showModal();
+  });
 }
 
 // ───────────────────────── devices ─────────────────────────
@@ -97,8 +127,7 @@ function renderDevices() {
     .sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name));
   const nearby = state.devices.filter((d) => !d.paired && d.online);
 
-  const grid = $("my-devices");
-  grid.replaceChildren(...mine.map((d) => h("button", {
+  $("my-devices").replaceChildren(...mine.map((d) => h("button", {
     class: `tile ${d.online ? "online" : "offline"}`,
     "data-id": d.id,
     title: d.online ? `Send to ${d.name}` : `${d.name} is offline`,
@@ -120,14 +149,13 @@ function renderDevices() {
       h("div", { class: "sub", text: `${osName(d.os)} · not paired` })),
     h("button", { class: "btn primary small", onclick: () => startPairing(d) }, "Pair"))));
 
-  if (state.devices.some((d) => d.online)) state.sawDevicesAt = Date.now();
   updateHelp();
+  if (state.choosing) renderChooser();
 }
 
 function updateHelp() {
-  // Show tips if nothing has been visible for a while.
   const quiet = !state.devices.some((d) => d.online) && Date.now() - state.startedAt > 8000;
-  $("help").hidden = !quiet;
+  $("help").hidden = !quiet || !state.info;
   $("help-mac").hidden = state.info?.os !== "macos";
   $("help-win").hidden = state.info?.os !== "windows";
 }
@@ -160,10 +188,12 @@ async function onMenuAction(action) {
       const paths = await invoke("pick", { folders: action === "folders" });
       if (paths.length) startSend(d.id, paths);
     } else if (action === "clipboard") {
-      trackSend(d.id, null);
-      await invoke("send_clipboard", { id: d.id }).catch((e) => sendFailed(d.id, e));
+      const id = newId();
+      addPendingRow(id, d, ["Clipboard text"], true);
+      invoke("send_clipboard", { id: d.id, transfer: id }).catch((e) => sendRejected(id, e));
     } else if (action === "forget") {
-      if (confirm(`Forget “${d.name}”? It won't be able to send you files until you pair again.`)) {
+      const ok = await ask(`Forget “${d.name}”?`, "It won't be able to send you files until you pair again.", "Forget");
+      if (ok) {
         await invoke("forget", { id: d.id });
         toast(`Forgot ${d.name}`);
       }
@@ -175,42 +205,49 @@ async function onMenuAction(action) {
 
 // ───────────────────────── sending ─────────────────────────
 
-function trackSend(device, paths) {
-  state.pendingSends.push({ device, paths, at: Date.now() });
+/** A row for a send we just started, before the app reports it. */
+function addPendingRow(id, device, names, text = false) {
+  state.transfers.set(id, {
+    id, direction: "send", peer: device.id, peer_name: device.name,
+    files: text ? 0 : names.length, folders: 0, names, has_text: text,
+    total_bytes: 0, done: 0, status: "active", message: "", samples: [], savedTo: [],
+  });
+  renderTransfers();
 }
 
-function sendFailed(device, e) {
-  // Errors after the transfer started are shown on its row; only report
-  // errors that happened before it got that far.
-  const i = state.pendingSends.findIndex((p) => p.device === device);
-  if (i >= 0) {
-    state.pendingSends.splice(i, 1);
-    toast(errText(e), "error");
-  }
+function sendRejected(id, e) {
+  const t = state.transfers.get(id);
+  // If the app already reported the end of this transfer, keep that.
+  if (t && t.status === "active") finish(id, "failed", errText(e));
+  else if (!t) toast(errText(e), "error");
 }
 
-function startSend(device, paths, resume = null) {
-  const dev = state.devices.find((d) => d.id === device);
-  if (!dev || !dev.paired) return toast("Pair with this device first.", "error");
-  if (!dev.online) return toast(`${dev.name} is offline.`, "error");
-  trackSend(device, paths);
-  invoke("send_paths", { id: device, paths, resume }).catch((e) => sendFailed(device, e));
+function canSendTo(deviceId) {
+  const dev = state.devices.find((d) => d.id === deviceId);
+  if (!dev || !dev.paired) { toast("Pair with this device first.", "error"); return null; }
+  if (!dev.online) { toast(`${dev.name} is offline. Make sure it's on and on the same Wi-Fi.`, "error"); return null; }
+  return dev;
+}
+
+function startSend(deviceId, paths, resumeId = null) {
+  const dev = canSendTo(deviceId);
+  if (!dev) return false;
+  // A second click on "Try again" must not start the same transfer twice.
+  if (resumeId && state.transfers.get(resumeId)?.status === "active") return false;
+  const id = resumeId || newId();
+  state.sendPaths.set(id, { device: deviceId, paths });
+  addPendingRow(id, dev, paths.map(baseName));
+  invoke("send_paths", { id: deviceId, paths, transfer: id }).catch((e) => sendRejected(id, e));
+  return true;
 }
 
 // ───────────────────────── transfers ─────────────────────────
 
 function onStarted(t) {
   const existing = state.transfers.get(t.id);
-  if (t.direction === "send") {
-    const i = state.pendingSends.findIndex((p) => p.device === t.peer);
-    if (i >= 0) {
-      const p = state.pendingSends.splice(i, 1)[0];
-      if (p.paths) state.sendPaths.set(t.id, { device: t.peer, paths: p.paths });
-    }
-  }
   state.transfers.set(t.id, {
     ...t, done: existing?.done || 0, status: "active", message: "",
-    startedAt: performance.now(), samples: [], savedTo: [],
+    samples: [], savedTo: [],
   });
   renderTransfers();
 }
@@ -228,7 +265,11 @@ function onProgress(id, done, total) {
 
 function finish(id, status, message = "", savedTo = []) {
   const t = state.transfers.get(id);
-  if (!t) return;
+  if (!t) {
+    // A receive that failed before it started (e.g. not enough space).
+    if (status === "failed" && message) toast(`A transfer couldn't be received: ${message}`, "error");
+    return;
+  }
   t.status = status;
   t.message = message;
   t.savedTo = savedTo;
@@ -249,50 +290,91 @@ function renderTransfers() {
   renderQueued = true;
   requestAnimationFrame(() => {
     renderQueued = false;
-    const list = [...state.transfers.values()].reverse();
-    $("transfers-section").hidden = list.length === 0;
-    $("transfers").replaceChildren(...list.map(transferRow));
+    const ids = [...state.transfers.keys()].reverse();
+    $("transfers-section").hidden = ids.length === 0;
+    // Rows are kept and updated in place, so buttons stay clickable while
+    // progress updates arrive.
+    for (const [id, row] of state.rows) {
+      if (!state.transfers.has(id)) { row.el.remove(); state.rows.delete(id); }
+    }
+    const list = $("transfers");
+    ids.forEach((id, i) => {
+      const row = updateRow(state.transfers.get(id));
+      if (list.children[i] !== row.el) list.insertBefore(row.el, list.children[i] || null);
+    });
   });
 }
 
-function transferRow(t) {
+function updateRow(t) {
+  let row = state.rows.get(t.id);
+  if (!row) {
+    const art = h("span", { class: "art" });
+    const title = h("div", { class: "title" });
+    const sub = h("div", { class: "sub" });
+    const fill = h("i");
+    const bar = h("div", { class: "bar" }, fill);
+    const actions = h("div", { class: "row-actions" });
+    const el = h("div", { class: "row-card transfer" }, art, h("div", { class: "grow" }, title, sub, bar), actions);
+    row = { el, art, title, sub, bar, fill, actions, key: "" };
+    state.rows.set(t.id, row);
+  }
   const sending = t.direction === "send";
-  const pct = t.total_bytes ? Math.min(100, (t.done / t.total_bytes) * 100) : (t.status === "done" ? 100 : 0);
+  const bad = ["failed", "declined", "cancelled"].includes(t.status);
+  row.el.className = `row-card transfer ${t.status === "done" ? "done" : ""} ${bad ? "bad" : ""}`;
+  row.art.className = `art ${sending ? "send" : "receive"}`;
+  if (!row.art.firstChild || row.art.dataset.dir !== t.direction) {
+    row.art.replaceChildren(svg(sending ? ICON.up : ICON.down));
+    row.art.dataset.dir = t.direction;
+  }
   const what = describe(t);
-  const title = sending ? `${what} → ${t.peer_name}` : `${what} from ${t.peer_name}`;
-  let sub = "";
-  let actions = [];
+  row.title.textContent = sending ? `${what} → ${t.peer_name}` : `${what} from ${t.peer_name}`;
 
+  const textOnly = (t.files || 0) === 0 && (t.folders || 0) === 0 && t.has_text;
+  let sub = "";
   if (t.status === "active") {
     const sp = speedOf(t);
     const left = sp > 0 ? (t.total_bytes - t.done) / sp : NaN;
     sub = t.done === 0 && sending ? "Waiting for the other device…"
+      : textOnly ? "Sending…"
       : `${size(t.done)} of ${size(t.total_bytes)}${sp > 0 ? ` · ${size(sp)}/s · ${duration(left)} left` : ""}`;
-    actions.push(h("button", { class: "btn small", onclick: () => invoke("cancel", { id: t.id }) }, "Cancel"));
   } else if (t.status === "done") {
-    sub = t.files === 0 ? (sending ? "Sent" : "Copied to your clipboard")
+    sub = textOnly ? (sending ? "Sent" : (t.copied === false ? "Received" : "Copied to your clipboard"))
       : `${sending ? "Sent" : "Received"} · ${size(t.total_bytes)}`;
-    if (!sending && t.savedTo.length) {
-      actions.push(h("button", { class: "btn small", onclick: () => invoke("reveal", { path: t.savedTo[0] }).catch((e) => toast(errText(e), "error")) }, "Show in folder"));
-    }
   } else {
     sub = t.message;
-    const retry = state.sendPaths.get(t.id);
-    if (sending && retry && t.status === "failed") {
-      actions.push(h("button", { class: "btn small", onclick: () => {
-        state.transfers.delete(t.id);
-        startSend(retry.device, retry.paths, t.id);
-      } }, "Try again"));
-    }
   }
+  row.sub.textContent = sub;
+  const pct = t.total_bytes ? Math.min(100, (t.done / t.total_bytes) * 100) : (t.status === "done" ? 100 : 0);
+  row.bar.hidden = !(t.status === "active" || t.status === "done") || textOnly;
+  row.fill.style.width = `${pct}%`;
 
-  return h("div", { class: `row-card transfer ${t.status === "done" ? "done" : ""} ${["failed", "declined", "cancelled"].includes(t.status) ? "bad" : ""}` },
-    h("span", { class: `art ${sending ? "send" : "receive"}` }, svg(sending ? ICON.up : ICON.down)),
-    h("div", { class: "grow" },
-      h("div", { class: "title", text: title }),
-      h("div", { class: "sub", text: sub }),
-      t.status === "active" || t.status === "done" ? h("div", { class: "bar" }, h("i", { style: `width:${pct}%` })) : null),
-    ...actions);
+  // Rebuild buttons only when the set of actions changes.
+  const retry = state.sendPaths.get(t.id);
+  const key = `${t.status}|${!sending && t.savedTo.length > 0}|${sending && !!retry}`;
+  if (key !== row.key) {
+    row.key = key;
+    const acts = [];
+    if (t.status === "active") {
+      acts.push(h("button", { class: "btn small", onclick: () => invoke("cancel", { id: t.id }).catch(() => {}) }, "Cancel"));
+    } else if (t.status === "done" && !sending && t.savedTo.length) {
+      acts.push(h("button", { class: "btn small", onclick: () => invoke("reveal", { path: t.savedTo[0] }).catch((e) => toast(errText(e), "error")) }, "Show in folder"));
+    } else if (t.status === "failed" && sending && retry) {
+      // Resumes: the same id lets the receiver keep what it already has.
+      acts.push(h("button", { class: "btn small", onclick: () => startSend(retry.device, retry.paths, t.id) }, "Try again"));
+    }
+    row.actions.replaceChildren(...acts);
+  }
+  return row;
+}
+
+/** The app restarted its network side: anything running has stopped. */
+function onRestarted() {
+  for (const t of state.transfers.values()) {
+    if (t.status === "active") { t.status = "failed"; t.message = "Interrupted when Sharere restarted — try again."; }
+  }
+  state.incoming = [];
+  showIncoming();
+  renderTransfers();
 }
 
 // ───────────────────────── pairing ─────────────────────────
@@ -305,7 +387,7 @@ function showPair() {
   $("pair-code").hidden = !p.code;
   $("pair-code").textContent = p.code ? `${p.code.slice(0, 3)} ${p.code.slice(3)}` : "";
   $("pair-yes").hidden = p.phase !== "confirm";
-  $("pair-no").textContent = p.phase === "error" ? "Close" : "Cancel";
+  $("pair-no").textContent = p.phase === "error" || p.phase === "waiting" ? "Close" : "Cancel";
   $("pair-text").textContent = {
     connecting: `Contacting ${p.name}…`,
     confirm: `Check that ${p.name} shows the same code, then confirm on both devices.`,
@@ -316,12 +398,12 @@ function showPair() {
 }
 
 async function startPairing(device) {
+  state.cancelledPairs.delete(device.id);
   state.pair = { peer: device.id, name: device.name, phase: "connecting" };
   showPair();
   try {
     await invoke("pair", { id: device.id });
-    state.pair = null;
-    showPair();
+    if (state.pair && state.pair.peer === device.id) { state.pair = null; showPair(); }
     toast(`Paired with ${device.name}. Drag files onto it to send.`);
   } catch (e) {
     if (state.pair && state.pair.peer === device.id) {
@@ -332,24 +414,32 @@ async function startPairing(device) {
 }
 
 function onPairCode(ev) {
-  const name = ev.peer_name;
+  // The user cancelled this pairing while it was still connecting.
+  if (state.cancelledPairs.has(ev.peer)) {
+    state.cancelledPairs.delete(ev.peer);
+    invoke("confirm_pair", { pair: ev.pair_id, accept: false });
+    return;
+  }
   if (state.pair && state.pair.peer === ev.peer) {
     Object.assign(state.pair, { pairId: ev.pair_id, code: ev.code, phase: "confirm" });
+  } else if (state.pair && state.pair.phase !== "error") {
+    // Already busy with another pairing: refuse the newcomer.
+    invoke("confirm_pair", { pair: ev.pair_id, accept: false });
+    return;
   } else {
-    state.pair = { peer: ev.peer, name, pairId: ev.pair_id, code: ev.code, phase: "confirm", incoming: true };
+    state.pair = { peer: ev.peer, name: ev.peer_name, pairId: ev.pair_id, code: ev.code, phase: "confirm", incoming: true };
   }
   showPair();
 }
 
 function onPairFinished(ev) {
-  if (!state.pair || state.pair.peer !== ev.peer) return;
-  if (state.pair.incoming) {
+  if (!state.pair || state.pair.pairId !== ev.pair_id) return;
+  if (ev.success) {
     const name = state.pair.name;
     state.pair = null;
     showPair();
-    if (ev.success) toast(`Paired with ${name}.`);
-    else toast(ev.error || "Pairing didn't complete.", "error");
-  } else if (!ev.success) {
+    toast(`Paired with ${name}.`);
+  } else {
     state.pair = { ...state.pair, phase: "error", error: ev.error || "Pairing didn't complete." };
     showPair();
   }
@@ -363,6 +453,12 @@ function showIncoming() {
   if (!t) { if (dlg.open) dlg.close(); return; }
   $("incoming-text").textContent = `${t.peer_name} wants to send you ${describe(t)}${t.total_bytes ? ` (${size(t.total_bytes)})` : ""}.`;
   if (!dlg.open) dlg.showModal();
+}
+
+function queueIncoming(t) {
+  const i = state.incoming.findIndex((x) => x.id === t.id);
+  if (i >= 0) state.incoming[i] = t; else state.incoming.push(t);
+  showIncoming();
 }
 
 function answerIncoming(accept) {
@@ -403,6 +499,11 @@ async function saveSettings(e) {
     ask_before_receiving: $("set-ask").checked,
     visible: $("set-visible").checked,
   };
+  const restarts = settings.visible !== state.info.settings.visible;
+  const busy = [...state.transfers.values()].some((t) => t.status === "active");
+  if (restarts && busy && !(await ask("Stop running transfers?", "Changing visibility restarts Sharere's network connection, which stops transfers in progress.", "Continue"))) {
+    return;
+  }
   try {
     await invoke("save_settings", { settings });
     if ($("set-autostart").checked !== state.info.autostart) {
@@ -421,29 +522,48 @@ async function refreshInfo() {
   $("me-name").textContent = state.info.settings.device_name;
   $("me-dot").classList.toggle("on", state.info.settings.visible);
   $("me").title = state.info.settings.visible ? "This device — visible to your devices" : "This device — hidden on this network";
+  $("fatal").hidden = true;
   updateHelp();
 }
 
 // ───────────────────────── choose device (Send with Sharere) ─────────────────────────
 
+async function takePendingPaths() {
+  const paths = await invoke("take_pending_paths").catch(() => []);
+  if (paths.length) chooseDevice(paths);
+}
+
 function chooseDevice(paths) {
+  state.choosing = paths;
+  renderChooser();
+  if (!$("choose-dialog").open) $("choose-dialog").showModal();
+}
+
+/** Re-drawn whenever devices change, so a device coming online appears. */
+function renderChooser() {
+  const paths = state.choosing;
   const online = state.devices.filter((d) => d.paired && d.online);
-  if (online.length === 1) return startSend(online[0].id, paths);
   $("choose-text").textContent = online.length
     ? `${paths.length} item${paths.length === 1 ? "" : "s"} selected.`
-    : "None of your devices are online right now.";
+    : "Looking for your devices… Make sure the other laptop has Sharere open on the same Wi-Fi.";
   $("choose-list").replaceChildren(...online.map((d) => h("button", {
     class: "row-card", style: "cursor:pointer;text-align:left",
-    onclick: () => { $("choose-dialog").close(); startSend(d.id, paths); },
+    onclick: () => { closeChooser(); startSend(d.id, paths); },
   }, h("span", { class: "art" }, svg(ICON.laptop)), h("div", { class: "grow" }, h("div", { class: "title", text: d.name })))));
-  $("choose-dialog").showModal();
+}
+
+function closeChooser() {
+  state.choosing = null;
+  if ($("choose-dialog").open) $("choose-dialog").close();
 }
 
 // ───────────────────────── drag and drop ─────────────────────────
 
 function tileAt(pos) {
   if (!pos) return null;
-  const r = window.devicePixelRatio || 1;
+  // Windows reports physical pixels; macOS and Linux report the same
+  // logical coordinates the page uses.
+  const r = state.info?.os === "windows" ? (window.devicePixelRatio || 1) : 1;
   const el = document.elementFromPoint(pos.x / r, pos.y / r);
   return el ? el.closest(".tile") : null;
 }
@@ -482,14 +602,35 @@ function onEvent(ev) {
     case "started": onStarted(ev.transfer); break;
     case "progress": onProgress(ev.id, ev.done, ev.total); break;
     case "completed": finish(ev.id, "done", "", ev.saved_to); break;
-    case "declined": dropIncoming(ev.id); finish(ev.id, "declined", "The other device declined."); break;
+    case "declined": {
+      dropIncoming(ev.id);
+      const t = state.transfers.get(ev.id);
+      // On the sender, the reason says why (declined, not enough space…).
+      if (t) finish(ev.id, "declined", t.direction === "send" ? `Not sent: ${ev.reason}` : "Declined.");
+      break;
+    }
     case "cancelled": dropIncoming(ev.id); finish(ev.id, "cancelled", "Cancelled."); break;
     case "failed": dropIncoming(ev.id); finish(ev.id, "failed", ev.error); break;
-    case "incoming": state.incoming.push(ev.transfer); showIncoming(); break;
-    case "text_received": toast(`Text from ${ev.from_name} copied to your clipboard`); break;
+    case "incoming": queueIncoming(ev.transfer); break;
     case "pair_code": onPairCode(ev); break;
     case "pair_finished": onPairFinished(ev); break;
   }
+}
+
+function onText({ from, text, copied }) {
+  if (copied) return toast(`Text from ${from} copied to your clipboard`);
+  // Couldn't copy it automatically: show it so it isn't lost.
+  $("text-title").textContent = `Text from ${from}`;
+  $("text-body").value = text;
+  if (!$("text-dialog").open) $("text-dialog").showModal();
+}
+
+function onSkipped({ transfer, items }) {
+  const n = items.length;
+  const examples = items.slice(0, 3).map((i) => `${baseName(i.path)} (${i.reason})`).join("; ");
+  toast(`${n} item${n === 1 ? " was" : "s were"} left out: ${examples}${n > 3 ? "; …" : ""}`, "error");
+  const t = state.transfers.get(transfer);
+  if (t) t.skipped = n;
 }
 
 // ───────────────────────── startup ─────────────────────────
@@ -519,7 +660,11 @@ function wireUi() {
   });
   $("pair-no").addEventListener("click", () => {
     const p = state.pair;
-    if (p && p.pairId && p.phase !== "error") invoke("confirm_pair", { pair: p.pairId, accept: false });
+    if (p) {
+      if (p.pairId && p.phase === "confirm") invoke("confirm_pair", { pair: p.pairId, accept: false });
+      // Still connecting: decline the code as soon as it arrives.
+      if (p.phase === "connecting") state.cancelledPairs.add(p.peer);
+    }
     state.pair = null;
     showPair();
   });
@@ -528,41 +673,66 @@ function wireUi() {
   $("incoming-yes").addEventListener("click", () => answerIncoming(true));
   $("incoming-no").addEventListener("click", () => answerIncoming(false));
   $("incoming-dialog").addEventListener("cancel", (e) => { e.preventDefault(); answerIncoming(false); });
+  // Some engines close the dialog on Esc anyway; reopen it for the next offer.
+  $("incoming-dialog").addEventListener("close", () => { if (state.incoming.length) setTimeout(showIncoming); });
 
-  $("choose-cancel").addEventListener("click", () => $("choose-dialog").close());
+  $("choose-cancel").addEventListener("click", closeChooser);
+  $("choose-dialog").addEventListener("close", () => { state.choosing = null; });
+
+  $("text-close").addEventListener("click", () => $("text-dialog").close());
+  $("text-copy").addEventListener("click", () => {
+    invoke("copy_text", { text: $("text-body").value })
+      .then(() => { $("text-dialog").close(); toast("Copied"); })
+      .catch(() => { $("text-body").select(); toast("Couldn't copy — select the text and copy it yourself.", "error"); });
+  });
 
   $("settings-form").addEventListener("submit", saveSettings);
   $("set-cancel").addEventListener("click", () => $("settings-dialog").close());
+  $("set-quit").addEventListener("click", async () => {
+    if (await ask("Quit Sharere?", "Your devices won't be able to send you files until you open it again.", "Quit")) invoke("quit");
+  });
   $("set-dir-btn").addEventListener("click", async () => {
     const dir = await invoke("choose_folder").catch(() => null);
     if (dir) $("set-dir").value = dir;
   });
 }
 
+function showFatal(msg) {
+  $("fatal").textContent = `Sharere couldn't start: ${msg}`;
+  $("fatal").hidden = false;
+  $("me-name").textContent = "Not running";
+}
+
+async function loadState() {
+  await refreshInfo();
+  state.devices = await invoke("list_devices");
+  renderDevices();
+  for (const t of await invoke("pending_offers").catch(() => [])) queueIncoming(t);
+  await takePendingPaths();
+}
+
 async function init() {
-  state.startedAt = Date.now();
   wireUi();
   await listen("sharere://event", (e) => onEvent(e.payload));
   await listen("sharere://devices", (e) => { state.devices = e.payload; renderDevices(); });
+  await listen("sharere://text", (e) => onText(e.payload));
+  await listen("sharere://skipped", (e) => onSkipped(e.payload));
   await listen("sharere://send-to", (e) => startSend(e.payload.device, e.payload.paths));
-  await listen("sharere://send-request", (e) => chooseDevice(e.payload));
-  await listen("sharere://fatal", (e) => toast(`Sharere couldn't start: ${e.payload}`, "error"));
-  await listen("sharere://ready", async () => {
-    await refreshInfo().catch(() => {});
-    state.devices = await invoke("list_devices").catch(() => state.devices);
-    renderDevices();
-  });
+  await listen("sharere://send-request", () => takePendingPaths());
+  await listen("sharere://fatal", (e) => showFatal(e.payload));
+  await listen("sharere://restarted", onRestarted);
+  await listen("sharere://ready", () => loadState().catch(() => {}));
   await setupDragDrop();
 
-  // The node may have started before we subscribed: poll until it answers.
-  for (let i = 0; i < 100 && !state.info; i++) {
+  // The app may have started (or failed) before we were listening.
+  for (;;) {
     try {
-      await refreshInfo();
-      state.devices = await invoke("list_devices");
-      renderDevices();
-    } catch {
-      await new Promise((r) => setTimeout(r, 300));
+      if (await invoke("startup_status")) { await loadState(); break; }
+    } catch (e) {
+      showFatal(errText(e));
+      break;
     }
+    await new Promise((r) => setTimeout(r, 300));
   }
   setInterval(updateHelp, 2000);
 }

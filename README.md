@@ -32,6 +32,9 @@ Received text is copied straight to your clipboard.
 - **Visible to my devices on this network**: turn this off on public Wi-Fi.
 - **Open Sharere when I log in**.
 
+Only one copy of Sharere can run per computer (the app *or* the `sharere`
+command-line tool); use `--data-dir` to run a separate test identity.
+
 ### If a laptop doesn't show up
 
 - Both laptops must have Sharere open and be on the **same Wi-Fi**. Guest and
@@ -102,7 +105,7 @@ CI=true cargo tauri build              # installers for the current OS
 
 | OS | Output | Notes |
 |---|---|---|
-| macOS | `target/release/bundle/dmg/Sharere_*.dmg` | Unsigned. The first time, right-click the app and choose **Open**. Signing needs an Apple Developer account. |
+| macOS | `target/release/bundle/dmg/Sharere_*.dmg` | Not notarized. After dragging it to Applications, the first launch needs **System Settings › Privacy & Security › Open Anyway** (macOS 15+), or run `xattr -dr com.apple.quarantine /Applications/Sharere.app`. Notarizing needs an Apple Developer account. |
 | Windows | `target/release/bundle/nsis/Sharere_*-setup.exe` | Adds a Windows Firewall rule for private networks. |
 | Linux | `.deb` and `.AppImage` in `target/release/bundle/` | For the tray icon on GNOME, install the *AppIndicator* extension. |
 

@@ -109,18 +109,42 @@ impl Store {
 
     fn modify(&self, f: impl FnOnce(&mut Vec<PairedDevice>) -> bool) -> Result<()> {
         let _g = self.lock.lock().unwrap();
-        let mut list = self.list();
+        // Start from what's on disk, so a change made by another process
+        // (e.g. the command-line tool) is never overwritten.
+        let mut list = match std::fs::read(&self.path) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|_| self.list()),
+            Err(_) => self.list(),
+        };
         if !f(&mut list) {
+            if list != *self.tx.borrow() {
+                self.tx.send_replace(list);
+            }
             return Ok(());
         }
         list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&list)?)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path).with_context(|| format!("saving {}", self.path.display()))?;
+        write_atomic(&self.path, &serde_json::to_vec_pretty(&list)?)?;
         self.tx.send_replace(list);
         Ok(())
     }
+}
+
+/// Writes a file so that after a crash it holds either the old or the new
+/// contents, never a truncated mix.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path).with_context(|| format!("saving {}", path.display()))?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

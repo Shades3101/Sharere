@@ -19,6 +19,7 @@ use iroh::{
     protocol::{AcceptError, ProtocolHandler},
     Endpoint, EndpointAddr, EndpointId,
 };
+use serde::Serialize;
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter},
     task::JoinSet,
@@ -31,10 +32,10 @@ use crate::{
     node::AcceptMode,
     proto::{
         close, hex, Done, Entry, EntryKind, FileHeader, Offer, Outcome, Reply, TransferId, ALPN, DATA_STREAMS,
-        MAX_ENTRIES, MAX_TEXT,
+        MAX_ENTRIES, MAX_MTIME, MAX_TEXT,
     },
     sanitize,
-    shared::Shared,
+    shared::{Ask, CancelFlag, Shared},
     wire,
 };
 
@@ -45,6 +46,8 @@ pub const PARTIAL_DIR: &str = ".partial";
 /// Keep this much disk space free after a transfer.
 const DISK_MARGIN: u64 = 64 * 1024 * 1024;
 const SEND_ATTEMPTS: u32 = 3;
+/// Headroom kept below the frame limit when checking an offer's size.
+const FRAME_HEADROOM: usize = 64 * 1024;
 
 /// Errors that end a transfer for good (no automatic retry).
 #[derive(Debug)]
@@ -69,7 +72,22 @@ fn failed(msg: impl Into<String>) -> anyhow::Error {
     TransferError::Failed(msg.into()).into()
 }
 
+/// Aborts a background task when dropped (so it can't outlive its transfer).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 // ───────────────────────── collecting local files ─────────────────────────
+
+/// Something in the selection that won't be sent, and why.
+#[derive(Debug, Clone, Serialize)]
+pub struct Skipped {
+    pub path: PathBuf,
+    pub reason: String,
+}
 
 /// Files and folders selected for sending.
 #[derive(Debug, Clone)]
@@ -77,11 +95,14 @@ pub struct Selection {
     pub entries: Vec<Entry>,
     /// Source path for each entry (`None` for folders).
     pub sources: Vec<Option<PathBuf>>,
-    /// Symlinks and special files that were skipped.
-    pub skipped: Vec<PathBuf>,
+    /// Items inside the selected folders that are left out.
+    pub skipped: Vec<Skipped>,
 }
 
 impl Selection {
+    pub fn empty() -> Self {
+        Self { entries: vec![], sources: vec![], skipped: vec![] }
+    }
     pub fn total_bytes(&self) -> u64 {
         self.entries.iter().map(Entry::size).sum()
     }
@@ -90,60 +111,158 @@ impl Selection {
     }
 }
 
+/// The name a selected item is sent under.
+fn top_name(p: &Path) -> Result<String> {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let from = |q: &Path| q.file_name().and_then(|n| n.to_str()).map(str::to_string);
+    if let Some(n) = from(&abs).filter(|n| n != "." && n != "..") {
+        return Ok(n);
+    }
+    // "." or ".." or a drive/volume root: resolve, then fall back to a
+    // readable label like "D" for "D:\".
+    if let Some(n) = p.canonicalize().ok().as_deref().and_then(from) {
+        return Ok(n);
+    }
+    let label: String = abs.to_string_lossy().chars().filter(|c| c.is_alphanumeric()).collect();
+    Ok(if label.is_empty() { "Drive".into() } else { label })
+}
+
 /// Builds the entry list for `paths` (files and/or folders, recursively).
-/// Symlinks inside folders are skipped, never followed.
+///
+/// Items the user picked directly must be sendable. Inside folders,
+/// anything that can't be sent — links, special files, unreadable files or
+/// folders, names another OS can't store, names that clash — is skipped
+/// and reported in [`Selection::skipped`] instead of failing everything.
 pub fn collect(paths: &[PathBuf]) -> Result<Selection> {
-    let mut sel = Selection { entries: Vec::new(), sources: Vec::new(), skipped: Vec::new() };
+    let mut sel = Selection::empty();
+    let mut taken: HashSet<String> = HashSet::new();
     for p in paths {
         let meta = std::fs::metadata(p).with_context(|| format!("can't open {}", p.display()))?;
-        let canonical = p.canonicalize().with_context(|| format!("can't open {}", p.display()))?;
-        let name = canonical
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| anyhow!("{} has no usable name", p.display()))?
-            .to_string();
+        let raw = top_name(p)?;
+        sanitize::check_component(&raw)
+            .map_err(|e| anyhow!("can't send \"{}\": {e}. Rename it first.", p.display()))?;
+        // Two picked items with the same name (from different folders) get
+        // numbered, like the receiver does.
+        let name = unique_in(&raw, meta.is_dir(), &mut taken);
         if meta.is_file() {
+            std::fs::File::open(p).with_context(|| format!("can't read {}", p.display()))?;
             sel.entries.push(entry(name, &meta));
-            sel.sources.push(Some(canonical));
+            sel.sources.push(Some(p.to_path_buf()));
         } else if meta.is_dir() {
             sel.entries.push(entry(name.clone(), &meta));
             sel.sources.push(None);
-            let walker = walkdir::WalkDir::new(&canonical).min_depth(1).follow_links(false).sort_by_file_name();
-            for item in walker {
-                let item = item.with_context(|| format!("reading folder {}", p.display()))?;
-                let ft = item.file_type();
-                if !(ft.is_dir() || ft.is_file()) {
-                    sel.skipped.push(item.path().to_path_buf());
-                    continue;
-                }
-                let rel = item.path().strip_prefix(&canonical)?;
-                let mut path = name.clone();
-                for comp in rel.components() {
-                    let c = comp
-                        .as_os_str()
-                        .to_str()
-                        .ok_or_else(|| anyhow!("{} has a name that isn't valid text", item.path().display()))?;
-                    path.push('/');
-                    path.push_str(c);
-                }
-                let meta = item.metadata()?;
-                sel.entries.push(entry(path, &meta));
-                sel.sources.push(ft.is_file().then(|| item.path().to_path_buf()));
-            }
+            collect_dir(p, &name, &mut sel)?;
         } else {
             bail!("{} is not a file or folder", p.display());
         }
     }
     sanitize::check_entries(sel.entries.iter().map(|e| (e.path.as_str(), e.is_dir())))
         .map_err(|e| anyhow!("can't send this selection: {e}"))?;
-    if sel.entries.len() > MAX_ENTRIES {
-        bail!("too many files ({}; the limit is {MAX_ENTRIES})", sel.entries.len());
-    }
+    check_offer_size(&sel.entries)?;
     Ok(sel)
 }
 
+fn collect_dir(root: &Path, name: &str, sel: &mut Selection) -> Result<()> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut it = walkdir::WalkDir::new(root).min_depth(1).follow_links(false).sort_by_file_name().into_iter();
+    while let Some(item) = it.next() {
+        let item = match item {
+            Ok(i) => i,
+            Err(e) => {
+                // Unreadable subfolder (e.g. a drive's ".Spotlight-V100" or
+                // "System Volume Information"): skip it and keep going.
+                let path = e.path().map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf());
+                sel.skipped.push(Skipped { path, reason: "can't be read".into() });
+                continue;
+            }
+        };
+        let ft = item.file_type();
+        let skip = |sel: &mut Selection, reason: &str| {
+            sel.skipped.push(Skipped { path: item.path().to_path_buf(), reason: reason.into() });
+        };
+        if ft.is_symlink() {
+            skip(sel, "links aren't sent");
+            continue;
+        }
+        if !(ft.is_dir() || ft.is_file()) {
+            skip(sel, "special files aren't sent");
+            continue;
+        }
+        let rel = item.path().strip_prefix(root)?;
+        let mut path = name.to_string();
+        let mut bad = None;
+        for comp in rel.components() {
+            match comp.as_os_str().to_str() {
+                Some(c) => {
+                    if let Err(e) = sanitize::check_component(c) {
+                        bad = Some(format!("its name can't be used on every computer ({e})"));
+                    }
+                    path.push('/');
+                    path.push_str(c);
+                }
+                None => bad = Some("its name isn't valid text".into()),
+            }
+        }
+        if bad.is_none() && !seen.insert(sanitize::collision_key(&path)) {
+            bad = Some("another item has the same name apart from upper/lower case".into());
+        }
+        if let Some(reason) = bad {
+            skip(sel, &reason);
+            if ft.is_dir() {
+                it.skip_current_dir();
+            }
+            continue;
+        }
+        let meta = match item.metadata() {
+            Ok(m) => m,
+            Err(_) => {
+                skip(sel, "can't be read");
+                continue;
+            }
+        };
+        if ft.is_file() && std::fs::File::open(item.path()).is_err() {
+            skip(sel, "can't be read (it may be locked or protected)");
+            continue;
+        }
+        sel.entries.push(entry(path, &meta));
+        sel.sources.push(ft.is_file().then(|| item.path().to_path_buf()));
+    }
+    Ok(())
+}
+
+/// The offer must fit in one control message.
+fn check_offer_size(entries: &[Entry]) -> Result<()> {
+    let too_many =
+        || failed(format!("too many files in one send ({}); please send the folder in smaller parts", entries.len()));
+    if entries.len() > MAX_ENTRIES {
+        return Err(too_many());
+    }
+    let probe = Offer { transfer_id: [0; 16], sender_name: "x".repeat(64), entries: entries.to_vec(), text: None };
+    if wire::encoded_len(&probe)? + FRAME_HEADROOM > wire::MAX_FRAME {
+        return Err(too_many());
+    }
+    Ok(())
+}
+
+fn unique_in(name: &str, is_dir: bool, taken: &mut HashSet<String>) -> String {
+    let (stem, ext) = split_ext(name, is_dir);
+    let mut candidate = name.to_string();
+    let mut n = 1;
+    while taken.contains(&sanitize::collision_key(&candidate)) {
+        candidate = numbered(stem, ext, n);
+        n += 1;
+    }
+    taken.insert(sanitize::collision_key(&candidate));
+    candidate
+}
+
 fn entry(path: String, meta: &std::fs::Metadata) -> Entry {
-    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .filter(|t| (0..=MAX_MTIME).contains(t));
     #[cfg(unix)]
     let executable = {
         use std::os::unix::fs::PermissionsExt;
@@ -166,6 +285,10 @@ fn top_names(entries: &[Entry]) -> Vec<String> {
         .collect()
 }
 
+fn folder_count(entries: &[Entry]) -> u64 {
+    entries.iter().filter(|e| e.is_dir()).count() as u64
+}
+
 /// Did the peer close the connection with this application code?
 fn closed_with(conn: &Connection, code: u32) -> bool {
     matches!(
@@ -178,8 +301,8 @@ fn peer_cancelled(conn: &Connection) -> bool {
     closed_with(conn, close::CANCELLED)
 }
 
-fn spawn_progress(shared: Arc<Shared>, id: String, done: Arc<AtomicU64>, total: u64) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+fn spawn_progress(shared: Arc<Shared>, id: String, done: Arc<AtomicU64>, total: u64) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
         let mut last = u64::MAX;
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -189,50 +312,48 @@ fn spawn_progress(shared: Arc<Shared>, id: String, done: Arc<AtomicU64>, total: 
                 shared.emit(Event::Progress { id: id.clone(), done: now, total });
             }
         }
-    })
+    }))
 }
 
 // ───────────────────────────── sending ─────────────────────────────
 
-/// Sends `selection` and/or `text` to `addr`. Runs until the transfer
-/// finishes; progress is reported through events. Retries automatically
-/// (resuming) if the connection drops.
+/// Sends `selection` and/or `text`. Runs until the transfer finishes;
+/// progress is reported through events. Retries automatically (resuming)
+/// if the connection drops; `resolve` is asked for the device's current
+/// address before each attempt.
+#[allow(clippy::too_many_arguments)]
 pub async fn send(
     endpoint: &Endpoint,
     shared: &Arc<Shared>,
-    addr: EndpointAddr,
+    resolve: impl Fn() -> EndpointAddr,
     peer_name: String,
     selection: Selection,
     text: Option<String>,
-    resume_id: Option<TransferId>,
+    id: Option<TransferId>,
 ) -> Result<TransferId> {
-    if let Some(t) = &text {
-        if t.len() > MAX_TEXT {
-            bail!("text is too long ({} bytes; the limit is {MAX_TEXT})", t.len());
-        }
+    if text.as_ref().is_some_and(|t| t.len() > MAX_TEXT) {
+        bail!("text is too long (the limit is {} KB)", MAX_TEXT / 1024);
     }
     if selection.entries.is_empty() && text.is_none() {
         bail!("nothing to send");
     }
-    let id: TransferId = resume_id.unwrap_or_else(rand::random);
+    let peer = resolve().id;
+    let id: TransferId = id.unwrap_or_else(rand::random);
     let idhex = hex(&id);
     let total = selection.total_bytes();
     let info = TransferInfo {
         id: idhex.clone(),
         direction: Direction::Send,
-        peer: addr.id,
+        peer,
         peer_name,
         files: selection.file_count(),
+        folders: folder_count(&selection.entries),
         total_bytes: total,
         names: top_names(&selection.entries),
         has_text: text.is_some(),
     };
-    let offer = Offer {
-        transfer_id: id,
-        sender_name: shared.config.device_name.clone(),
-        entries: selection.entries.clone(),
-        text,
-    };
+    let offer = Offer { transfer_id: id, sender_name: shared.device_name(), entries: selection.entries.clone(), text };
+    let cancel = shared.begin(id, peer);
     shared.emit(Event::Started { transfer: info });
     let progress = Arc::new(AtomicU64::new(0));
     let ticker = spawn_progress(shared.clone(), idhex.clone(), progress.clone(), total);
@@ -241,19 +362,26 @@ pub async fn send(
     let mut attempt = 0;
     let result = loop {
         attempt += 1;
-        let r = send_once(endpoint, shared, &addr, &offer, &sources, &progress, attempt).await;
+        let attempt_fut = send_once(endpoint, shared, resolve(), &offer, &sources, &progress, attempt);
+        let r = tokio::select! {
+            r = attempt_fut => r,
+            _ = cancel.wait() => Err(TransferError::Cancelled.into()),
+        };
         match r {
             Ok(()) => break Ok(()),
-            Err(_) if shared.was_cancelled(&id) => break Err(TransferError::Cancelled.into()),
+            Err(_) if cancel.is_set() => break Err(TransferError::Cancelled.into()),
             Err(e) if e.downcast_ref::<TransferError>().is_some() || attempt >= SEND_ATTEMPTS => break Err(e),
             Err(e) => {
                 warn!(id = %idhex, attempt, "send interrupted, retrying: {e:#}");
-                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(attempt as u64)) => {}
+                    _ = cancel.wait() => break Err(TransferError::Cancelled.into()),
+                }
             }
         }
     };
-    ticker.abort();
-    shared.unregister(&id);
+    drop(ticker);
+    shared.end(&id);
     match &result {
         Ok(()) => {
             shared.emit(Event::Progress { id: idhex.clone(), done: total, total });
@@ -271,24 +399,25 @@ pub async fn send(
 async fn send_once(
     endpoint: &Endpoint,
     shared: &Arc<Shared>,
-    addr: &EndpointAddr,
+    addr: EndpointAddr,
     offer: &Offer,
     sources: &Arc<Vec<Option<PathBuf>>>,
     progress: &Arc<AtomicU64>,
     attempt: u32,
 ) -> Result<()> {
     let id = offer.transfer_id;
-    let conn = match wire::connect(endpoint, addr.clone(), ALPN).await {
+    let peer = addr.id;
+    let conn = match wire::connect(endpoint, addr, ALPN).await {
         Ok(c) => c,
         // Unreachable on the first try: the device is off or elsewhere —
         // say so right away rather than retrying.
         Err(_) if attempt == 1 => return Err(failed(wire::UNREACHABLE)),
         Err(e) => return Err(e),
     };
-    if conn.remote_id() != addr.id {
+    if conn.remote_id() != peer {
         bail!("connected to the wrong device");
     }
-    shared.register(id, conn.clone());
+    shared.set_conn(id, &conn);
     let res = send_on(&conn, offer, sources, progress).await;
     match &res {
         Ok(()) => conn.close(close::OK.into(), b"done"),
@@ -296,8 +425,10 @@ async fn send_once(
         Err(_) if closed_with(&conn, close::NOT_PAIRED) => {
             return Err(failed("the other device doesn't recognise this one any more — pair them again"))
         }
-        Err(_) if shared.was_cancelled(&id) => {}
         Err(e) if e.downcast_ref::<TransferError>().is_some() => conn.close(close::ERROR.into(), b"error"),
+        Err(_) if closed_with(&conn, close::ERROR) => {
+            return Err(failed("the other device ran into a problem and stopped the transfer"))
+        }
         Err(_) => {}
     }
     res
@@ -313,7 +444,8 @@ async fn send_on(
     wire::write_frame(&mut ctl_s, offer).await?;
     let reply: Reply = wire::expect_frame(&mut ctl_r).await?;
     let offsets = match reply {
-        Reply::Decline { reason } => return Err(TransferError::Declined(reason).into()),
+        Reply::Decline { reason } => return Err(TransferError::Declined(clean_text(&reason)).into()),
+        Reply::Completed => return Ok(()),
         Reply::Accept { offsets } => offsets,
     };
     let entries = Arc::new(offer.entries.clone());
@@ -324,37 +456,60 @@ async fn send_on(
     let offsets = Arc::new(offsets);
 
     let files: VecDeque<usize> = (0..entries.len()).filter(|&i| !entries[i].is_dir()).collect();
+    let file_count = files.len() as u64;
     let workers = DATA_STREAMS.min(files.len());
     let queue = Arc::new(Mutex::new(files));
-    let hashes = Arc::new(Mutex::new(vec![None; entries.len()]));
     let mut set = JoinSet::new();
     for _ in 0..workers {
         set.spawn(send_worker(
             conn.clone(),
             queue.clone(),
-            hashes.clone(),
             entries.clone(),
             sources.clone(),
             offsets.clone(),
             progress.clone(),
         ));
     }
-    while let Some(r) = set.join_next().await {
-        r.context("send worker panicked")??;
+    // Watch the control stream while sending: if the receiver has to stop
+    // (disk full, damaged data…) it says why, and we stop right away with
+    // that reason instead of a generic connection error.
+    let mut outcome = Box::pin(wire::expect_frame::<Outcome>(&mut ctl_r));
+    let reported = |reason: &str| failed(format!("the other device reported: {}", clean_text(reason)));
+    loop {
+        tokio::select! {
+            r = set.join_next() => match r {
+                None => break,
+                Some(r) => {
+                    if let Err(e) = r.context("send worker panicked")? {
+                        if e.downcast_ref::<TransferError>().is_none() {
+                            let said = tokio::time::timeout(Duration::from_secs(2), &mut outcome).await;
+                            if let Ok(Ok(Outcome::Failed { reason })) = said {
+                                return Err(reported(&reason));
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            },
+            o = &mut outcome => {
+                return Err(match o? {
+                    Outcome::Failed { reason } => reported(&reason),
+                    Outcome::Ok => failed("the other device ended the transfer early"),
+                });
+            }
+        }
     }
-    let hashes = std::mem::take(&mut *hashes.lock().unwrap());
-    wire::write_frame(&mut ctl_s, &Done { hashes }).await?;
+    wire::write_frame(&mut ctl_s, &Done { files: file_count }).await?;
     ctl_s.finish()?;
-    match wire::expect_frame::<Outcome>(&mut ctl_r).await? {
+    match outcome.await? {
         Outcome::Ok => Ok(()),
-        Outcome::Failed { reason } => Err(failed(format!("the other device reported: {reason}"))),
+        Outcome::Failed { reason } => Err(reported(&reason)),
     }
 }
 
 async fn send_worker(
     conn: Connection,
     queue: Arc<Mutex<VecDeque<usize>>>,
-    hashes: Arc<Mutex<Vec<Option<[u8; 32]>>>>,
     entries: Arc<Vec<Entry>>,
     sources: Arc<Vec<Option<PathBuf>>>,
     offsets: Arc<Vec<u64>>,
@@ -368,30 +523,31 @@ async fn send_worker(
             stream = Some(conn.open_uni().await?);
         }
         let s = stream.as_mut().expect("just opened");
-        let size = entries[i].size();
+        let entry = &entries[i];
+        let size = entry.size();
         let offset = offsets[i];
-        let len = size - offset;
         let path = sources[i].as_ref().expect("files always have a source");
+        let changed = || failed(format!("{} changed while it was being sent — try again", path.display()));
         let mut f =
             tokio::fs::File::open(path).await.map_err(|e| failed(format!("can't read {}: {e}", path.display())))?;
+        let read_err = |e: std::io::Error| failed(format!("reading {}: {e}", path.display()));
         let mut hasher = blake3::Hasher::new();
-        let changed = || failed(format!("{} changed while it was being sent", path.display()));
         // Hash the part the receiver already has.
         let mut left = offset;
         while left > 0 {
             let want = left.min(CHUNK as u64) as usize;
-            let n = f.read(&mut buf[..want]).await.map_err(|e| failed(format!("reading {}: {e}", path.display())))?;
+            let n = f.read(&mut buf[..want]).await.map_err(read_err)?;
             if n == 0 {
                 return Err(changed());
             }
             hasher.update(&buf[..n]);
             left -= n as u64;
         }
-        wire::write_frame(s, &FileHeader { index: i as u32, offset, len }).await?;
-        let mut left = len;
+        wire::write_frame(s, &FileHeader { index: i as u32, offset, len: size - offset }).await?;
+        let mut left = size - offset;
         while left > 0 {
             let want = left.min(CHUNK as u64) as usize;
-            let n = f.read(&mut buf[..want]).await.map_err(|e| failed(format!("reading {}: {e}", path.display())))?;
+            let n = f.read(&mut buf[..want]).await.map_err(read_err)?;
             if n == 0 {
                 return Err(changed());
             }
@@ -400,12 +556,31 @@ async fn send_worker(
             progress.fetch_add(n as u64, Ordering::Relaxed);
             left -= n as u64;
         }
-        hashes.lock().unwrap()[i] = Some(*hasher.finalize().as_bytes());
+        // The file must not have grown or been rewritten while we read it,
+        // or the receiver would get a mix of old and new contents.
+        if f.read(&mut buf[..1]).await.map_err(read_err)? != 0 {
+            return Err(changed());
+        }
+        let now = tokio::fs::metadata(path).await.map_err(read_err)?;
+        let mtime = now.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+        if now.len() != size || (entry.mtime.is_some() && mtime != entry.mtime) {
+            return Err(changed());
+        }
+        s.write_all(hasher.finalize().as_bytes()).await?;
     }
     if let Some(mut s) = stream {
         s.finish()?;
     }
     Ok(())
+}
+
+/// Peer-supplied text shown to the user: no control/formatting characters
+/// (except newlines and tabs), bounded length.
+pub fn clean_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| (!c.is_control() || matches!(c, '\n' | '\t')) && !sanitize::is_deceptive(*c))
+        .take(500)
+        .collect()
 }
 
 // ──────────────────────────── receiving ────────────────────────────
@@ -463,8 +638,8 @@ async fn decline(ctl_s: &mut SendStream, reason: &str) {
 
 async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
     let peer = conn.remote_id();
-    let (mut ctl_s, mut ctl_r) = conn.accept_bi().await?;
-    let offer: Offer = wire::expect_frame(&mut ctl_r).await?;
+    let (mut ctl_s, mut ctl_r) = tokio::time::timeout(Duration::from_secs(15), conn.accept_bi()).await??;
+    let offer: Offer = tokio::time::timeout(Duration::from_secs(30), wire::expect_frame(&mut ctl_r)).await??;
     let id = offer.transfer_id;
     let idhex = hex(&id);
     let sender_name = clean_name(&offer.sender_name);
@@ -476,48 +651,107 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
             return Err(e);
         }
     };
+    // A retry of something we already saved in full (the sender missed our
+    // final message): just tell it so.
+    if shared.completed(peer, id).is_some() {
+        let _ = wire::write_frame(&mut ctl_s, &Reply::Completed).await;
+        let _ = ctl_s.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+        return Ok(());
+    }
     let info = TransferInfo {
         id: idhex.clone(),
         direction: Direction::Receive,
         peer,
         peer_name: sender_name.clone(),
         files,
+        folders: folder_count(&offer.entries),
         total_bytes: total,
         names: top_names(&offer.entries),
         has_text: offer.text.is_some(),
     };
 
-    let accept = match shared.config.accept_mode {
-        AcceptMode::Auto => true,
-        AcceptMode::Ask => shared.ask(id, info.clone()).await,
-    };
-    if !accept {
-        decline(&mut ctl_s, "the other device declined").await;
-        shared.emit(Event::Declined { id: idhex, reason: "declined".into() });
-        let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
-        return Ok(());
+    // Retries of a transfer the user already accepted don't ask again.
+    let ask = shared.accept_mode() == AcceptMode::Ask && !shared.was_accepted(peer, id);
+    if ask {
+        match shared.ask(id, peer, info.clone(), &conn).await {
+            Ask::Accept => {}
+            Ask::Decline => {
+                decline(&mut ctl_s, "the other device declined").await;
+                shared.emit(Event::Declined { id: idhex, reason: "declined".into() });
+                let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+                return Ok(());
+            }
+            Ask::Superseded => return Ok(()),
+            Ask::Gone => {
+                shared.emit(Event::Cancelled { id: idhex });
+                return Ok(());
+            }
+        }
     }
+    shared.mark_accepted(peer, id);
 
     // A retry of the same transfer replaces any older connection for it,
     // and waits until the old handler has stopped writing.
     let lock = shared.transfer_lock(peer, id, &conn);
     let _guard = lock.lock().await;
-    shared.register(id, conn.clone());
+    let cancel = shared.begin(id, peer);
+    shared.set_conn(id, &conn);
     let progress = Arc::new(AtomicU64::new(0));
     let ticker = spawn_progress(shared.clone(), idhex.clone(), progress.clone(), total);
-    let res = receive_accepted(shared, &conn, peer, &sender_name, offer, info, ctl_s, ctl_r, &progress).await;
-    ticker.abort();
-    let cancelled = shared.was_cancelled(&id) || peer_cancelled(&conn);
-    shared.unregister(&id);
+    let mut accepted = false;
+    // The folder in use when the transfer starts (it can be changed in
+    // Settings while a transfer runs).
+    let root = shared.download_dir();
+    let res = receive_accepted(
+        shared,
+        &root,
+        &conn,
+        peer,
+        &sender_name,
+        offer,
+        info,
+        &mut ctl_s,
+        ctl_r,
+        &progress,
+        &cancel,
+        &mut accepted,
+    )
+    .await;
+    drop(ticker);
+    let superseded = shared.take_superseded(&conn);
+    let cancelled = cancel.is_set() || peer_cancelled(&conn);
+    shared.end(&id);
     match &res {
         Ok(saved) => {
+            shared.forget_accepted(peer, id);
+            shared.mark_completed(peer, id, saved.clone());
             shared.emit(Event::Progress { id: idhex.clone(), done: total, total });
             shared.emit(Event::Completed { id: idhex, saved_to: saved.clone() });
         }
-        Err(_) if cancelled => shared.emit(Event::Cancelled { id: idhex }),
-        Err(e) => shared.emit(Event::Failed { id: idhex, error: format!("{e:#}") }),
+        // A newer attempt of this transfer took over; it reports the result.
+        Err(_) if superseded => {}
+        Err(_) if cancelled => {
+            shared.forget_accepted(peer, id);
+            remove_partial(&root, &peer, &id).await;
+            shared.emit(Event::Cancelled { id: idhex });
+        }
+        Err(e) => {
+            // Tell the sender what went wrong, so it doesn't retry blindly.
+            let reason = format!("{e:#}");
+            if accepted {
+                let _ = wire::write_frame(&mut ctl_s, &Outcome::Failed { reason: reason.clone() }).await;
+            } else {
+                decline(&mut ctl_s, &reason).await;
+            }
+            let _ = ctl_s.finish();
+            shared.emit(Event::Failed { id: idhex, error: reason });
+        }
     }
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+    if res.is_err() && !superseded && !cancelled {
+        conn.close(close::ERROR.into(), b"error");
+    }
     res.map(|_| ())
 }
 
@@ -526,54 +760,65 @@ struct RecvState {
     offsets: Vec<u64>,
     pdir: PathBuf,
     claimed: Mutex<Vec<bool>>,
-    hashes: Mutex<Vec<Option<[u8; 32]>>>,
     progress: Arc<AtomicU64>,
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn receive_accepted(
     shared: &Arc<Shared>,
+    root: &Path,
     conn: &Connection,
     peer: EndpointId,
     sender_name: &str,
     offer: Offer,
     info: TransferInfo,
-    mut ctl_s: SendStream,
+    ctl_s: &mut SendStream,
     ctl_r: RecvStream,
     progress: &Arc<AtomicU64>,
+    cancel: &CancelFlag,
+    accepted: &mut bool,
 ) -> Result<Vec<PathBuf>> {
     let id = offer.transfer_id;
     let idhex = hex(&id);
-    let root = shared.config.download_dir.clone();
+    let root = root.to_path_buf();
     let has_files = !offer.entries.is_empty();
+    let pdir = partial_dir(&root, &peer, &id);
 
+    let mut _reservation = None;
     let offsets = if has_files {
-        tokio::fs::create_dir_all(&root).await.with_context(|| format!("creating {}", root.display()))?;
-        let pdir = partial_dir(&root, &peer, &id);
+        tokio::fs::create_dir_all(&root)
+            .await
+            .map_err(|e| failed(format!("can't create the download folder {}: {e}", root.display())))?;
+        check_path_lengths(&root, &offer.entries)?;
         let offsets = prepare_partial(&pdir, &offer.entries).await?;
+        hide_dir(&root.join(PARTIAL_DIR));
         let needed: u64 = offer.entries.iter().zip(&offsets).map(|(e, o)| e.size() - o).sum();
         let avail = fs4::available_space(&root).unwrap_or(u64::MAX);
-        if needed.saturating_add(DISK_MARGIN) > avail {
-            let msg = format!("not enough disk space (needs {} MB, {} MB free)", needed / 1_000_000, avail / 1_000_000);
-            decline(&mut ctl_s, &msg).await;
-            return Err(failed(msg));
+        let reserved = shared.reserved();
+        if needed.saturating_add(reserved).saturating_add(DISK_MARGIN) > avail {
+            return Err(failed(format!(
+                "not enough disk space (needs {} MB, {} MB free)",
+                needed / 1_000_000,
+                avail.saturating_sub(reserved) / 1_000_000
+            )));
         }
+        _reservation = Some(shared.reserve(needed));
         offsets
     } else {
         Vec::new()
     };
     progress.store(offsets.iter().sum(), Ordering::Relaxed);
-    wire::write_frame(&mut ctl_s, &Reply::Accept { offsets: offsets.clone() }).await?;
+    wire::write_frame(ctl_s, &Reply::Accept { offsets: offsets.clone() }).await?;
+    *accepted = true;
     shared.emit(Event::Started { transfer: info });
 
     let n = offer.entries.len();
     let files_total = offer.entries.iter().filter(|e| !e.is_dir()).count();
     let state = Arc::new(RecvState {
-        pdir: partial_dir(&root, &peer, &id),
+        pdir: pdir.clone(),
         entries: offer.entries,
         offsets,
         claimed: Mutex::new(vec![false; n]),
-        hashes: Mutex::new(vec![None; n]),
         progress: progress.clone(),
     });
 
@@ -596,88 +841,139 @@ async fn receive_accepted(
             }
         }
     }
-    let done = done.expect("loop exits only when done is set");
-
-    // Verify every file's hash.
-    if done.hashes.len() != n {
-        let reason = "invalid completion message".to_string();
-        let _ = wire::write_frame(&mut ctl_s, &Outcome::Failed { reason: reason.clone() }).await;
-        return Err(failed(reason));
+    if done.is_some_and(|d| d.files != files_total as u64) {
+        bail!("the sender reported a different number of files");
     }
-    let got = std::mem::take(&mut *state.hashes.lock().unwrap());
-    let mut bad = Vec::new();
-    for (i, e) in state.entries.iter().enumerate() {
-        if e.is_dir() {
-            continue;
-        }
-        if got[i].is_none() || got[i] != done.hashes[i] {
-            bad.push(e.path.clone());
-            let _ = tokio::fs::remove_file(state.pdir.join(format!("{i}.part"))).await;
-        }
-    }
-    if !bad.is_empty() {
-        let reason = format!("{} file(s) were corrupted in transit: {}", bad.len(), bad.join(", "));
-        let _ = wire::write_frame(&mut ctl_s, &Outcome::Failed { reason: reason.clone() }).await;
-        return Err(failed(reason));
+    // Last chance to honour a cancel: once files start moving into place we
+    // finish the job and report it, rather than leaving half a folder.
+    if cancel.is_set() || conn.close_reason().is_some() {
+        return Err(TransferError::Cancelled.into());
     }
 
     let saved = if has_files {
         let st = state.clone();
         let root2 = root.clone();
-        match tokio::task::spawn_blocking(move || finalize(&root2, &st.pdir, &st.entries)).await? {
-            Ok(saved) => saved,
-            Err(e) => {
-                let reason = format!("couldn't save files: {e:#}");
-                let _ = wire::write_frame(&mut ctl_s, &Outcome::Failed { reason: reason.clone() }).await;
-                return Err(failed(reason));
-            }
-        }
+        tokio::task::spawn_blocking(move || finalize(&root2, &st.pdir, &st.entries))
+            .await?
+            .map_err(|e| failed(format!("couldn't save the files: {e:#}")))?
     } else {
         Vec::new()
     };
     if let Some(text) = offer.text {
         shared.emit(Event::TextReceived { id: idhex, from: peer, from_name: sender_name.to_string(), text });
     }
-    wire::write_frame(&mut ctl_s, &Outcome::Ok).await?;
-    ctl_s.finish()?;
+    // The files are saved; a lost final message must not turn this into a
+    // failure (a retry is answered from the completed list).
+    let _ = wire::write_frame(ctl_s, &Outcome::Ok).await;
+    let _ = ctl_s.finish();
     Ok(saved)
+}
+
+/// macOS refuses paths longer than 1023 bytes; fail up front instead of
+/// after the whole download.
+fn check_path_lengths(root: &Path, entries: &[Entry]) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        // Leave room for " (99)" being added to the top-level name.
+        let base = root.as_os_str().len() + 8;
+        if let Some(e) = entries.iter().find(|e| base + e.path.len() >= 1024) {
+            return Err(failed(format!("\"{}\" has a path too long to save on this Mac", e.path)));
+        }
+    }
+    Ok(())
 }
 
 pub fn partial_dir(root: &Path, peer: &EndpointId, id: &TransferId) -> PathBuf {
     root.join(PARTIAL_DIR).join(format!("{}-{}", &peer.to_string()[..16], hex(id)))
 }
 
-/// Returns resume offsets: if a previous attempt of this exact transfer left
-/// partial files, continue from their sizes; otherwise start fresh.
+async fn remove_partial(root: &Path, peer: &EndpointId, id: &TransferId) {
+    let _ = tokio::fs::remove_dir_all(partial_dir(root, peer, id)).await;
+    let _ = tokio::fs::remove_dir(root.join(PARTIAL_DIR)).await; // only if empty
+}
+
+/// Hides the in-progress folder in Windows Explorer (dot-folders are
+/// already hidden on macOS and Linux).
+fn hide_dir(_path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("attrib").arg("+h").arg(_path).creation_flags(CREATE_NO_WINDOW).status();
+    }
+}
+
+fn same_file(a: &Entry, b: &Entry) -> bool {
+    a.path == b.path && a.kind == b.kind && a.mtime == b.mtime
+}
+
+/// Returns resume offsets. Files left over from an earlier attempt of this
+/// transfer are kept if they're unchanged (same path, size and time) —
+/// even when other files in the selection changed.
 async fn prepare_partial(pdir: &Path, entries: &[Entry]) -> Result<Vec<u64>> {
     let manifest = pdir.join("manifest");
     let previous: Option<Vec<Entry>> =
         tokio::fs::read(&manifest).await.ok().and_then(|b| postcard::from_bytes(&b).ok());
-    if previous.as_deref() == Some(entries) {
-        let mut offsets = Vec::with_capacity(entries.len());
-        for (i, e) in entries.iter().enumerate() {
-            let have = match tokio::fs::metadata(pdir.join(format!("{i}.part"))).await {
-                Ok(m) if !e.is_dir() => m.len().min(e.size()),
-                _ => 0,
-            };
-            offsets.push(have);
+    let part = |i: usize| pdir.join(format!("{i}.part"));
+    let size_of = |p: PathBuf| async move { tokio::fs::metadata(p).await.map(|m| m.len()).unwrap_or(0) };
+
+    match previous {
+        Some(prev) if prev == entries => {
+            let mut offsets = Vec::with_capacity(entries.len());
+            for (i, e) in entries.iter().enumerate() {
+                offsets.push(if e.is_dir() { 0 } else { size_of(part(i)).await.min(e.size()) });
+            }
+            Ok(offsets)
         }
-        return Ok(offsets);
+        Some(prev) => {
+            // Keep unchanged files' partial data, renumbered to the new order.
+            let old: HashMap<&str, (usize, &Entry)> =
+                prev.iter().enumerate().filter(|(_, e)| !e.is_dir()).map(|(i, e)| (e.path.as_str(), (i, e))).collect();
+            let mut keep = Vec::new();
+            for (i, e) in entries.iter().enumerate().filter(|(_, e)| !e.is_dir()) {
+                if let Some((j, pe)) = old.get(e.path.as_str()) {
+                    if same_file(e, pe) && tokio::fs::rename(part(*j), pdir.join(format!("{i}.keep"))).await.is_ok() {
+                        keep.push(i);
+                    }
+                }
+            }
+            let mut dir = tokio::fs::read_dir(pdir).await?;
+            while let Some(f) = dir.next_entry().await? {
+                if f.path().extension().is_some_and(|x| x == "part") {
+                    let _ = tokio::fs::remove_file(f.path()).await;
+                }
+            }
+            let mut offsets = vec![0; entries.len()];
+            for i in keep {
+                tokio::fs::rename(pdir.join(format!("{i}.keep")), part(i)).await?;
+                offsets[i] = size_of(part(i)).await.min(entries[i].size());
+            }
+            write_synced(&manifest, &postcard::to_allocvec(entries)?).await?;
+            Ok(offsets)
+        }
+        None => {
+            match tokio::fs::remove_dir_all(pdir).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).context("clearing old partial files"),
+            }
+            tokio::fs::create_dir_all(pdir).await.context("creating the partial-files folder")?;
+            write_synced(&manifest, &postcard::to_allocvec(entries)?).await?;
+            Ok(vec![0; entries.len()])
+        }
     }
-    match tokio::fs::remove_dir_all(pdir).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("clearing old partial files"),
-    }
-    tokio::fs::create_dir_all(pdir).await.context("creating partial folder")?;
-    tokio::fs::write(&manifest, postcard::to_allocvec(entries)?).await?;
-    Ok(vec![0; entries.len()])
+}
+
+async fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut f = tokio::fs::File::create(path).await?;
+    f.write_all(bytes).await?;
+    f.sync_all().await?;
+    Ok(())
 }
 
 /// Reads one data stream; returns how many files it completed.
 async fn recv_stream(state: Arc<RecvState>, mut uni: RecvStream) -> Result<usize> {
     let mut count = 0;
-    while let Some(h) = wire::read_frame::<FileHeader>(&mut uni).await? {
+    while let Some(h) = wire::read_frame_max::<FileHeader>(&mut uni, 64).await? {
         let i = h.index as usize;
         let entry = state.entries.get(i).ok_or_else(|| anyhow!("peer sent an invalid file index"))?;
         let EntryKind::File { size } = entry.kind else {
@@ -733,7 +1029,15 @@ async fn recv_stream(state: Arc<RecvState>, mut uni: RecvStream) -> Result<usize
             left -= chunk.len() as u64;
         }
         w.flush().await?;
-        state.hashes.lock().unwrap()[i] = Some(*hasher.finalize().as_bytes());
+        let mut expected = [0u8; 32];
+        uni.read_exact(&mut expected).await.context("reading file checksum")?;
+        if *hasher.finalize().as_bytes() != expected {
+            drop(w);
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(failed(format!("\"{}\" was corrupted in transit — try again", entry.path)));
+        }
+        // On disk before we report success.
+        w.into_inner().sync_all().await?;
         count += 1;
     }
     Ok(count)
@@ -745,9 +1049,9 @@ static FINALIZE: Mutex<()> = Mutex::new(());
 
 /// Moves verified files from the partial folder into the download folder.
 /// Top-level names that already exist get " (1)", " (2)", … appended.
-/// Returns the final top-level paths.
+/// Never overwrites anything. Returns the final top-level paths.
 fn finalize(root: &Path, pdir: &Path, entries: &[Entry]) -> Result<Vec<PathBuf>> {
-    let _g = FINALIZE.lock().unwrap();
+    let _g = FINALIZE.lock().unwrap_or_else(|e| e.into_inner());
     let mut mapping: HashMap<&str, String> = HashMap::new();
     let mut taken: HashSet<String> = HashSet::new();
     let mut tops = Vec::new();
@@ -769,20 +1073,31 @@ fn finalize(root: &Path, pdir: &Path, entries: &[Entry]) -> Result<Vec<PathBuf>>
         // Joining an empty path would add a trailing separator ("a.txt/").
         Ok(if rest.as_os_str().is_empty() { base } else { base.join(rest) })
     };
+    let mut dirs: HashSet<PathBuf> = HashSet::new();
     for (i, e) in entries.iter().enumerate() {
         let dest = dest_of(e)?;
         match e.kind {
-            EntryKind::Dir => std::fs::create_dir_all(&dest).with_context(|| format!("creating {}", dest.display()))?,
+            EntryKind::Dir => {
+                std::fs::create_dir_all(&dest).with_context(|| format!("creating {}", dest.display()))?;
+                dirs.insert(dest);
+            }
             EntryKind::File { .. } => {
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+                let parent = dest.parent().expect("inside root").to_path_buf();
+                std::fs::create_dir_all(&parent).with_context(|| format!("creating {}", parent.display()))?;
+                // Two names can still mean the same file on some file
+                // systems; never let one replace another.
+                if std::fs::symlink_metadata(&dest).is_ok() {
+                    bail!("two received items would both be saved as {}", dest.display());
                 }
                 std::fs::rename(pdir.join(format!("{i}.part")), &dest)
                     .with_context(|| format!("saving {}", dest.display()))?;
                 apply_metadata(&dest, e);
+                dirs.insert(parent);
             }
         }
     }
+    // Make the new names durable before we report success.
+    sync_dirs(dirs.iter().chain(std::iter::once(&root.to_path_buf())));
     // Folder times last (adding files changes them), deepest first.
     for e in entries.iter().rev().filter(|e| e.is_dir()) {
         if let Ok(dest) = dest_of(e) {
@@ -792,46 +1107,102 @@ fn finalize(root: &Path, pdir: &Path, entries: &[Entry]) -> Result<Vec<PathBuf>>
     if let Err(e) = std::fs::remove_dir_all(pdir) {
         warn!("couldn't remove {}: {e}", pdir.display());
     }
+    let _ = std::fs::remove_dir(root.join(PARTIAL_DIR)); // only if empty
     Ok(tops)
 }
 
+fn sync_dirs<'a>(_dirs: impl Iterator<Item = &'a PathBuf>) {
+    #[cfg(unix)]
+    for d in _dirs {
+        if let Ok(f) = std::fs::File::open(d) {
+            let _ = f.sync_all();
+        }
+    }
+}
+
 fn apply_metadata(path: &Path, e: &Entry) {
-    if let Some(t) = e.mtime {
+    // Only plausible times: out-of-range values could overflow the OS time
+    // type (e.g. on Windows).
+    if let Some(t) = e.mtime.filter(|t| (0..=MAX_MTIME).contains(t)) {
         let _ = filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(t, 0));
     }
     #[cfg(unix)]
     if e.executable {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(m) = std::fs::metadata(path) {
-            let mut p = m.permissions();
-            // Owner/group/other execute where read is allowed; never setuid.
-            let mode = p.mode() & 0o777;
-            p.set_mode(mode | ((mode & 0o444) >> 2));
-            let _ = std::fs::set_permissions(path, p);
+            if m.is_file() {
+                let mut p = m.permissions();
+                // Execute where read is allowed; never setuid.
+                let mode = p.mode() & 0o777;
+                p.set_mode(mode | ((mode & 0o444) >> 2));
+                let _ = std::fs::set_permissions(path, p);
+            }
         }
+    }
+}
+
+fn split_ext(name: &str, is_dir: bool) -> (&str, Option<&str>) {
+    match name.rfind('.') {
+        Some(pos) if !is_dir && pos > 0 => (&name[..pos], Some(&name[pos + 1..])),
+        _ => (name, None),
+    }
+}
+
+/// `stem (n).ext`, shortening the stem so the name stays within 255 bytes.
+fn numbered(stem: &str, ext: Option<&str>, n: u32) -> String {
+    let suffix = format!(" ({n})");
+    let ext_len = ext.map_or(0, |e| e.len() + 1);
+    let mut stem = stem.to_string();
+    while stem.len() + suffix.len() + ext_len > 255 {
+        stem.pop();
+    }
+    match ext {
+        Some(ext) => format!("{stem}{suffix}.{ext}"),
+        None => format!("{stem}{suffix}"),
     }
 }
 
 /// `name`, or `name (1)`, `name (2)`… — first one free in `root`.
 pub fn unique_name(root: &Path, name: &str, is_dir: bool, taken: &mut HashSet<String>) -> String {
-    let (stem, ext) = match name.rfind('.') {
-        Some(pos) if !is_dir && pos > 0 => (&name[..pos], Some(&name[pos + 1..])),
-        _ => (name, None),
+    let (stem, ext) = split_ext(name, is_dir);
+    let free = |c: &str, taken: &HashSet<String>| {
+        // Anything but "doesn't exist" (including errors) counts as taken.
+        matches!(std::fs::symlink_metadata(root.join(c)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            && !taken.contains(&sanitize::collision_key(c))
+            && c != PARTIAL_DIR
     };
     let mut candidate = name.to_string();
     let mut n = 1;
-    while std::fs::symlink_metadata(root.join(&candidate)).is_ok()
-        || taken.contains(&sanitize::collision_key(&candidate))
-        || candidate == PARTIAL_DIR
-    {
-        candidate = match ext {
-            Some(ext) => format!("{stem} ({n}).{ext}"),
-            None => format!("{stem} ({n})"),
-        };
+    while !free(&candidate, taken) {
+        candidate = numbered(stem, ext, n);
         n += 1;
     }
     taken.insert(sanitize::collision_key(&candidate));
     candidate
+}
+
+/// Deletes partial downloads untouched for 2 days. Only touches folders
+/// Sharere itself created (named `<peer>-<transfer id>`).
+pub fn cleanup_stale_partials(download_dir: &Path) {
+    let Ok(dir) = std::fs::read_dir(download_dir.join(PARTIAL_DIR)) else { return };
+    let max_age = Duration::from_secs(2 * 24 * 3600);
+    for e in dir.flatten() {
+        let name = e.file_name();
+        let ours = name.to_str().is_some_and(|n| {
+            let b = n.as_bytes();
+            b.len() == 16 + 1 + 32 && b[16] == b'-' && n.chars().filter(|c| *c != '-').all(|c| c.is_ascii_hexdigit())
+        });
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if ours && old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    let _ = std::fs::remove_dir(download_dir.join(PARTIAL_DIR)); // only if empty
 }
 
 #[cfg(test)]
@@ -850,5 +1221,56 @@ mod tests {
         assert_eq!(unique_name(dir.path(), "NEW.tar.gz", false, &mut taken), "NEW.tar (1).gz");
         assert_eq!(unique_name(dir.path(), ".bashrc", false, &mut taken), ".bashrc");
         assert_eq!(unique_name(dir.path(), PARTIAL_DIR, true, &mut taken), ".partial (1)");
+    }
+
+    #[test]
+    fn numbered_names_stay_within_255_bytes() {
+        let long = "é".repeat(126); // 252 bytes
+        let n = numbered(&long, Some("mp4"), 12);
+        assert!(n.len() <= 255, "{}", n.len());
+        assert!(n.ends_with(" (12).mp4"));
+    }
+
+    #[test]
+    fn stale_cleanup_only_touches_our_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(PARTIAL_DIR);
+        std::fs::create_dir_all(p.join("my-own-folder")).unwrap();
+        let ours = p.join(format!("{}-{}", "a".repeat(16), "b".repeat(32)));
+        std::fs::create_dir_all(&ours).unwrap();
+        let old = filetime::FileTime::from_unix_time(1_000_000, 0);
+        filetime::set_file_mtime(&ours, old).unwrap();
+        filetime::set_file_mtime(p.join("my-own-folder"), old).unwrap();
+        cleanup_stale_partials(dir.path());
+        assert!(!ours.exists());
+        assert!(p.join("my-own-folder").exists());
+    }
+
+    #[test]
+    fn collect_skips_what_it_cannot_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Stuff");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("ok.txt"), b"x").unwrap();
+        std::fs::write(root.join("Icon\r"), b"x").unwrap(); // macOS custom-icon file
+        std::fs::write(root.join("sub").join("trailing."), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("ok.txt", root.join("link")).unwrap();
+        let sel = collect(std::slice::from_ref(&root)).unwrap();
+        let paths: Vec<_> = sel.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["Stuff", "Stuff/ok.txt", "Stuff/sub"]);
+        assert!(sel.skipped.len() >= 2, "{:?}", sel.skipped);
+    }
+
+    #[test]
+    fn collect_numbers_duplicate_top_level_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["one", "two"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+            std::fs::write(dir.path().join(d).join("README.md"), d).unwrap();
+        }
+        let sel = collect(&[dir.path().join("one/README.md"), dir.path().join("two/README.md")]).unwrap();
+        let paths: Vec<_> = sel.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["README.md", "README (1).md"]);
     }
 }

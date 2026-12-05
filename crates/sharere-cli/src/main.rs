@@ -1,9 +1,12 @@
-use std::{path::PathBuf, time::Duration};
+use std::{collections::VecDeque, path::PathBuf, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use sharere_core::{bench, default_data_dir, AcceptMode, Direction, EndpointId, Event, Node, NodeConfig};
-use tokio::io::AsyncBufReadExt;
+use sharere_core::{
+    bench, default_data_dir, transfer::clean_text, AcceptMode, Direction, EndpointId, Event, Node, Settings,
+    TransferInfo,
+};
+use tokio::{io::AsyncBufReadExt, sync::mpsc};
 
 #[derive(Parser)]
 #[command(name = "sharere", version, about = "AirDrop-style file sharing between your laptops")]
@@ -12,7 +15,7 @@ struct Cli {
     /// instances on the same machine.
     #[arg(long, global = true, env = "SHARERE_DATA_DIR")]
     data_dir: Option<PathBuf>,
-    /// Name shown to other devices.
+    /// Name shown to other devices (default: the name in Settings).
     #[arg(long, global = true)]
     name: Option<String>,
     #[command(subcommand)]
@@ -82,7 +85,8 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    let mut config = NodeConfig::new(cli.data_dir.unwrap_or_else(default_data_dir));
+    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let mut config = Settings::load(&data_dir).to_config(data_dir.clone());
     if let Some(name) = cli.name {
         config.device_name = name;
     }
@@ -123,17 +127,63 @@ async fn main() -> Result<()> {
     res
 }
 
+enum Prompt {
+    Transfer(TransferInfo),
+    Pair { id: String, peer_name: String, code: String },
+}
+
+impl Prompt {
+    fn show(&self) {
+        match self {
+            Prompt::Transfer(t) => println!(
+                "\n{} wants to send {}{} ({}). Accept? [y/N]",
+                t.peer_name,
+                describe(t),
+                if t.has_text && t.files + t.folders > 0 { " + a message" } else { "" },
+                size(t.total_bytes)
+            ),
+            Prompt::Pair { peer_name, code, .. } => {
+                println!("\n{peer_name} wants to pair with this device.");
+                println!("Does the other screen show the code {code}? [y/N]");
+            }
+        }
+    }
+}
+
+/// Reads stdin lines in the background. Lines typed while no prompt is
+/// open are thrown away, so they can't answer a prompt that appears later.
+fn stdin_lines() -> mpsc::UnboundedReceiver<(std::time::Instant, String)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            if tx.send((std::time::Instant::now(), l)).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 async fn listen(node: &Node) -> Result<()> {
-    println!("Sharere is running as \"{}\"", node.config().device_name);
+    println!("Sharere is running as \"{}\"", node.device_name());
     println!("Device ID: {}", node.id());
-    println!("Saving files to: {}", node.config().download_dir.display());
+    println!("Saving files to: {}", node.download_dir().display());
     println!("Press Ctrl-C to stop.\n");
     let mut devices = node.devices();
     let mut events = node.events();
-    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    let mut asking: Option<Prompt> = None;
+    let mut input = stdin_lines();
+    // Prompts are answered one at a time, in order.
+    let mut queue: VecDeque<Prompt> = VecDeque::new();
+    let mut shown_at: Option<std::time::Instant> = None;
     let mut last_print = std::time::Instant::now();
     loop {
+        if shown_at.is_none() {
+            if let Some(p) = queue.front() {
+                p.show();
+                shown_at = Some(std::time::Instant::now());
+            }
+        }
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
             changed = devices.changed() => {
@@ -144,34 +194,54 @@ async fn listen(node: &Node) -> Result<()> {
                     println!("  {}", device_line(d));
                 }
             }
-            line = stdin.next_line(), if asking.is_some() => {
-                let yes = matches!(line?.as_deref().map(str::trim), Some("y" | "Y" | "yes"));
-                match asking.take().expect("guarded") {
-                    Prompt::Transfer(id) => { node.respond(&id, yes); }
-                    Prompt::Pair(id) => { node.confirm_pair(&id, yes); }
+            line = input.recv() => {
+                let Some((at, line)) = line else { continue };
+                let Some(since) = shown_at else { continue }; // no prompt open: ignore
+                if at < since {
+                    continue; // typed before this prompt appeared
                 }
+                let yes = matches!(line.trim(), "y" | "Y" | "yes");
+                match queue.pop_front() {
+                    Some(Prompt::Transfer(t)) => { node.respond(&t.id, yes); }
+                    Some(Prompt::Pair { id, .. }) => { node.confirm_pair(&id, yes); }
+                    None => {}
+                }
+                shown_at = None;
                 println!("{}", if yes { "OK." } else { "Declined." });
             }
             ev = events.recv() => {
                 let Ok(ev) = ev else { continue };
                 match ev {
-                    Event::Incoming { transfer: t } => {
-                        println!(
-                            "\n{} wants to send {}{} ({}). Accept? [y/N]",
-                            t.peer_name, describe(&t.names, t.files), if t.has_text { " + text" } else { "" }, size(t.total_bytes)
-                        );
-                        asking = Some(Prompt::Transfer(t.id));
+                    Event::Incoming { transfer } => {
+                        queue.retain(|p| !matches!(p, Prompt::Transfer(t) if t.id == transfer.id));
+                        queue.push_back(Prompt::Transfer(transfer));
                     }
                     Event::PairCode { pair_id, peer_name, code, .. } => {
-                        println!("\n{peer_name} wants to pair with this device.");
-                        println!("Does the other screen show the code {code}? [y/N]");
-                        asking = Some(Prompt::Pair(pair_id));
+                        queue.push_back(Prompt::Pair { id: pair_id, peer_name, code });
                     }
-                    Event::PairFinished { success, error, .. } => {
-                        if success { println!("Paired!"); } else { println!("Pairing didn't complete: {}", error.unwrap_or_default()); }
+                    Event::PairFinished { pair_id, success, error, .. } => {
+                        // Drop the prompt if the other side gave up first.
+                        let front = matches!(queue.front(), Some(Prompt::Pair { id, .. }) if *id == pair_id);
+                        queue.retain(|p| !matches!(p, Prompt::Pair { id, .. } if *id == pair_id));
+                        if front && shown_at.is_some() {
+                            shown_at = None;
+                        }
+                        if success {
+                            println!("Paired!");
+                        } else {
+                            println!("Pairing didn't complete: {}", clean_text(&error.unwrap_or_default()));
+                        }
+                    }
+                    Event::Declined { id, .. } | Event::Cancelled { id } => {
+                        let front = matches!(queue.front(), Some(Prompt::Transfer(t)) if t.id == id);
+                        queue.retain(|p| !matches!(p, Prompt::Transfer(t) if t.id == id));
+                        if front && shown_at.is_some() {
+                            shown_at = None;
+                            println!("(The offer was withdrawn.)");
+                        }
                     }
                     Event::Started { transfer: t } if t.direction == Direction::Receive => {
-                        println!("Receiving {} from {}...", describe(&t.names, t.files), t.peer_name);
+                        println!("Receiving {} from {}...", describe(&t), t.peer_name);
                     }
                     Event::Progress { done, total, .. } if last_print.elapsed().as_millis() > 1000 => {
                         last_print = std::time::Instant::now();
@@ -183,9 +253,10 @@ async fn listen(node: &Node) -> Result<()> {
                             println!("  {}", p.display());
                         }
                     }
-                    Event::TextReceived { from_name, text, .. } => println!("Text from {from_name}:\n{text}"),
-                    Event::Failed { error, .. } => println!("Transfer failed: {error}"),
-                    Event::Cancelled { .. } => println!("Transfer cancelled."),
+                    Event::TextReceived { from_name, text, .. } => {
+                        println!("Text from {from_name}:\n{}", clean_text(&text));
+                    }
+                    Event::Failed { error, .. } => println!("Transfer failed: {}", clean_text(&error)),
                     _ => {}
                 }
             }
@@ -216,20 +287,9 @@ async fn send(node: &Node, target: &str, paths: Vec<PathBuf>, text: Option<Strin
         None => {
             let sel = sharere_core::transfer::collect(&paths)?;
             for s in &sel.skipped {
-                println!("Skipping {} (links and special files aren't sent)", s.display());
+                println!("Skipping {}: {}", s.path.display(), s.reason);
             }
-            println!(
-                "Sending {} to {}... (waiting for them to accept)",
-                describe(
-                    &paths
-                        .iter()
-                        .filter_map(|p| p.file_name())
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>(),
-                    sel.file_count()
-                ),
-                short(&id)
-            );
+            println!("Sending {} file(s), {} to {}...", sel.file_count(), size(sel.total_bytes()), short(&id));
             node.send_selection(id, sel, None).await
         }
     };
@@ -237,29 +297,6 @@ async fn send(node: &Node, target: &str, paths: Vec<PathBuf>, text: Option<Strin
     result?;
     println!("Done in {:.1}s.", started.elapsed().as_secs_f64());
     Ok(())
-}
-
-fn describe(names: &[String], files: u64) -> String {
-    match (names, files) {
-        ([one], 1) => format!("\"{one}\""),
-        _ if files == 0 => "a message".into(),
-        _ => format!("{files} files ({})", names.join(", ")),
-    }
-}
-
-fn size(b: u64) -> String {
-    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = b as f64;
-    let mut i = 0;
-    while v >= 1000.0 && i < U.len() - 1 {
-        v /= 1000.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{b} B")
-    } else {
-        format!("{v:.1} {}", U[i])
-    }
 }
 
 async fn devices(node: &Node, wait: u64) -> Result<()> {
@@ -285,18 +322,13 @@ fn device_line(d: &sharere_core::Device) -> String {
     )
 }
 
-enum Prompt {
-    Transfer(String),
-    Pair(String),
-}
-
 async fn pair(node: &Node, target: &str) -> Result<()> {
     let id = resolve(node, target).await?;
     let mut events = node.events();
     let n = node.clone();
     let mut task = tokio::spawn(async move { n.pair(id).await });
     println!("Contacting {}...", short(&id));
-    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut input = stdin_lines();
     loop {
         tokio::select! {
             r = &mut task => {
@@ -305,12 +337,24 @@ async fn pair(node: &Node, target: &str) -> Result<()> {
                 return Ok(());
             }
             ev = events.recv() => {
-                if let Ok(Event::PairCode { pair_id, peer_name, code, .. }) = ev {
+                // Only the session we started (a stranger's request could
+                // arrive at the same time).
+                if let Ok(Event::PairCode { pair_id, peer, peer_name, code }) = ev {
+                    if peer != id {
+                        node.confirm_pair(&pair_id, false);
+                        continue;
+                    }
                     println!("\nPairing code: {code}");
                     println!("Check that {peer_name} shows the same code, and confirm there too.");
                     println!("Same code? [y/N]");
-                    let line = stdin.next_line().await?;
-                    let yes = matches!(line.as_deref().map(str::trim), Some("y" | "Y" | "yes"));
+                    let shown = std::time::Instant::now();
+                    let yes = loop {
+                        match input.recv().await {
+                            Some((at, _)) if at < shown => continue,
+                            Some((_, l)) => break matches!(l.trim(), "y" | "Y" | "yes"),
+                            None => break false,
+                        }
+                    };
                     node.confirm_pair(&pair_id, yes);
                     if yes { println!("Waiting for the other device..."); }
                 }
@@ -360,6 +404,31 @@ async fn run_bench(node: &Node, target: &str, mb: u64, streams: usize) -> Result
         if r.direct { "direct" } else { "unknown" }
     );
     Ok(())
+}
+
+fn describe(t: &TransferInfo) -> String {
+    let names = t.names.join(", ");
+    match (t.files, t.folders) {
+        (0, 0) => "a message".into(),
+        (1, 0) => format!("\"{names}\""),
+        (0, _) => format!("{} empty folder(s) ({names})", t.folders),
+        (f, _) => format!("{f} file(s) ({names})"),
+    }
+}
+
+fn size(b: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1000.0 && i < U.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
 }
 
 fn short(id: &EndpointId) -> String {

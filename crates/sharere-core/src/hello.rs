@@ -2,6 +2,8 @@
 //! showing it in the device list. Open to any peer; reveals only the name,
 //! OS and app version.
 
+use std::{sync::Arc, time::Duration};
+
 use anyhow::{bail, Result};
 use iroh::{
     endpoint::Connection,
@@ -10,7 +12,12 @@ use iroh::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::wire;
+use crate::{shared::Shared, wire};
+
+/// A hello is tiny; anything bigger is refused before it is read.
+const MAX_HELLO: usize = 512;
+/// How long an (unauthenticated) hello connection may take in total.
+const HELLO_DEADLINE: Duration = Duration::from_secs(5);
 
 pub const ALPN: &[u8] = b"sharere/hello/1";
 const MAX_NAME: usize = 64;
@@ -36,9 +43,11 @@ impl Hello {
     }
 }
 
-/// Strip control characters and cap length so a peer can't mess up the UI.
+/// Strip control and invisible formatting characters and cap the length,
+/// so a peer can't mess up (or disguise itself in) the UI.
 pub fn clean_name(s: &str) -> String {
-    let s: String = s.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
+    let s: String =
+        s.chars().filter(|c| !c.is_control() && !crate::sanitize::is_deceptive(*c)).take(MAX_NAME).collect();
     let s = s.trim().to_string();
     if s.is_empty() {
         "Unnamed device".into()
@@ -54,7 +63,7 @@ pub async fn query(endpoint: &Endpoint, addr: EndpointAddr, my_name: &str) -> Re
     let (mut send, mut recv) = conn.open_bi().await?;
     wire::write_frame(&mut send, &Hello::local(my_name)).await?;
     send.finish()?;
-    let reply: Hello = wire::expect_frame(&mut recv).await?;
+    let reply: Hello = wire::expect_frame_max(&mut recv, MAX_HELLO).await?;
     conn.close(0u32.into(), b"bye");
     if conn.remote_id() != id {
         bail!("connected to the wrong device");
@@ -62,28 +71,42 @@ pub async fn query(endpoint: &Endpoint, addr: EndpointAddr, my_name: &str) -> Re
     Ok(reply.sanitized())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HelloHandler {
-    me: Hello,
+    shared: Arc<Shared>,
 }
 
 impl HelloHandler {
-    pub fn new(me: Hello) -> Self {
-        Self { me }
+    pub fn new(shared: Arc<Shared>) -> Self {
+        Self { shared }
+    }
+}
+
+impl std::fmt::Debug for HelloHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HelloHandler")
     }
 }
 
 impl ProtocolHandler for HelloHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let res: Result<()> = async {
+        // Open to anyone, so everything is small and time-limited.
+        let me = Hello::local(&self.shared.device_name());
+        let res = tokio::time::timeout(HELLO_DEADLINE, async {
             let (mut send, mut recv) = conn.accept_bi().await?;
-            let _theirs: Hello = wire::expect_frame(&mut recv).await?;
-            wire::write_frame(&mut send, &self.me).await?;
+            let _theirs: Hello = wire::expect_frame_max(&mut recv, MAX_HELLO).await?;
+            wire::write_frame(&mut send, &me).await?;
             send.finish()?;
+            // Let the reply reach the peer (it closes first), but don't
+            // keep the connection open beyond the deadline.
             conn.closed().await;
-            Ok(())
-        }
+            anyhow::Ok(())
+        })
         .await;
-        res.map_err(|e| AcceptError::from_boxed(e.into()))
+        conn.close(0u32.into(), b"bye");
+        match res {
+            Ok(Err(e)) => Err(AcceptError::from_boxed(e.into())),
+            _ => Ok(()),
+        }
     }
 }

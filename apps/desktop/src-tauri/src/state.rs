@@ -12,6 +12,11 @@ use tokio::sync::broadcast::error::RecvError;
 pub struct AppState {
     pub data_dir: PathBuf,
     node: tokio::sync::RwLock<Option<Node>>,
+    /// Why the node couldn't start, shown in the window.
+    start_error: Mutex<Option<String>>,
+    /// Files handed to the app at launch ("Open with Sharere"), kept until
+    /// the window asks for them.
+    pending_paths: Mutex<Vec<String>>,
     forwarders: Mutex<Vec<JoinHandle<()>>>,
     restart: tokio::sync::Mutex<()>,
 }
@@ -21,17 +26,37 @@ impl AppState {
         Self {
             data_dir,
             node: tokio::sync::RwLock::new(None),
+            start_error: Mutex::new(None),
+            pending_paths: Mutex::new(Vec::new()),
             forwarders: Mutex::new(Vec::new()),
             restart: tokio::sync::Mutex::new(()),
         }
     }
 
     pub async fn node(&self) -> Result<Node, String> {
-        self.node.read().await.clone().ok_or_else(|| "Sharere is still starting — try again in a moment.".to_string())
+        if let Some(n) = self.node.read().await.clone() {
+            return Ok(n);
+        }
+        Err(match self.start_error.lock().unwrap().clone() {
+            Some(e) => format!("Sharere couldn't start: {e}"),
+            None => "Sharere is still starting — try again in a moment.".to_string(),
+        })
+    }
+
+    pub fn start_error(&self) -> Option<String> {
+        self.start_error.lock().unwrap().clone()
     }
 
     pub fn settings(&self) -> Settings {
         Settings::load(&self.data_dir)
+    }
+
+    pub fn add_pending_paths(&self, paths: Vec<String>) {
+        self.pending_paths.lock().unwrap().extend(paths);
+    }
+
+    pub fn take_pending_paths(&self) -> Vec<String> {
+        std::mem::take(&mut *self.pending_paths.lock().unwrap())
     }
 }
 
@@ -39,14 +64,27 @@ impl AppState {
 pub async fn start_node(app: &AppHandle) -> anyhow::Result<()> {
     let state = app.state::<AppState>();
     let _g = state.restart.lock().await;
+    let restarting = state.node.read().await.is_some();
     if let Some(old) = state.node.write().await.take() {
         old.shutdown().await;
     }
     for h in state.forwarders.lock().unwrap().drain(..) {
         h.abort();
     }
+    if restarting {
+        // Anything that was running on the old node has stopped.
+        let _ = app.emit("sharere://restarted", ());
+    }
     let settings = state.settings();
-    let node = Node::start(settings.to_config(state.data_dir.clone())).await?;
+    let node = match Node::start(settings.to_config(state.data_dir.clone())).await {
+        Ok(n) => n,
+        Err(e) => {
+            *state.start_error.lock().unwrap() = Some(format!("{e:#}"));
+            let _ = app.emit("sharere://fatal", format!("{e:#}"));
+            return Err(e);
+        }
+    };
+    *state.start_error.lock().unwrap() = None;
     *state.node.write().await = Some(node.clone());
     let handles = vec![
         tauri::async_runtime::spawn(forward_events(app.clone(), node.clone())),
@@ -54,6 +92,20 @@ pub async fn start_node(app: &AppHandle) -> anyhow::Result<()> {
     ];
     state.forwarders.lock().unwrap().extend(handles);
     let _ = app.emit("sharere://ready", ());
+    Ok(())
+}
+
+/// Applies settings: name, folder and accept mode take effect at once;
+/// visibility needs a restart of the network side.
+pub async fn apply_settings(app: &AppHandle, new: &Settings, old: &Settings) -> anyhow::Result<()> {
+    let state = app.state::<AppState>();
+    if new.visible != old.visible {
+        return start_node(app).await;
+    }
+    if let Some(node) = state.node.read().await.clone() {
+        let cfg = new.to_config(state.data_dir.clone());
+        node.update_settings(cfg.device_name, cfg.download_dir, cfg.accept_mode);
+    }
     Ok(())
 }
 
@@ -65,16 +117,28 @@ pub fn show_window(app: &AppHandle) {
     }
 }
 
+/// Text shown in an OS notification. Some Linux notification servers
+/// interpret markup, so peer-controlled text is escaped there.
+fn plain(s: &str) -> String {
+    if cfg!(target_os = "linux") {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    } else {
+        s.to_string()
+    }
+}
+
 fn notify(app: &AppHandle, title: &str, body: &str) {
-    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+    if let Err(e) = app.notification().builder().title(plain(title)).body(plain(body)).show() {
         tracing::debug!("notification failed: {e}");
     }
 }
 
 pub fn describe(t: &TransferInfo) -> String {
-    match (t.names.as_slice(), t.files) {
-        (_, 0) if t.has_text => "a message".into(),
-        ([one], 1) => format!("\"{one}\""),
+    match (t.names.as_slice(), t.files, t.folders) {
+        (_, 0, 0) if t.has_text => "a message".into(),
+        ([one], 1, 0) => format!("\"{one}\""),
+        ([one], 0, _) => format!("the folder \"{one}\""),
+        ([one], _, _) => format!("\"{one}\" ({} files)", t.files),
         _ if t.files == 1 => "1 file".into(),
         _ => format!("{} files", t.files),
     }
@@ -116,6 +180,11 @@ async fn forward_events(app: AppHandle, node: Node) {
                 let copied = app.clipboard().write_text(text.clone()).is_ok();
                 let body = if copied { "Copied to your clipboard" } else { "Open Sharere to see it" };
                 notify(&app, &format!("Text from {from_name}"), body);
+                if !copied {
+                    show_window(&app);
+                }
+                let _ = app
+                    .emit("sharere://text", serde_json::json!({ "from": from_name, "text": text, "copied": copied }));
             }
             Event::Failed { id, error } => {
                 if let Some(t) = transfers.remove(id) {

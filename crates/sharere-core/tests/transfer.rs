@@ -110,8 +110,7 @@ async fn sends_files_and_folders() {
         filetime::FileTime::from_last_modification_time(&std::fs::metadata(b.dl.join("Album/one.txt")).unwrap());
     assert_eq!(mtime.unix_seconds(), 1_600_000_000);
     // Partial folder is cleaned up.
-    let leftovers: Vec<_> = std::fs::read_dir(b.dl.join(transfer::PARTIAL_DIR)).unwrap().collect();
-    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(!b.dl.join(transfer::PARTIAL_DIR).exists());
 }
 
 #[tokio::test]
@@ -398,4 +397,128 @@ async fn offline_device_fails_fast() {
             .unwrap_err();
     assert!(format!("{err:#}").contains("couldn't reach"), "{err:#}");
     assert!(start.elapsed() < Duration::from_secs(15), "took {:?}", start.elapsed());
+}
+
+/// Regression: Cancel used to be ignored while the first connection attempt
+/// (or a retry back-off) was in progress.
+#[tokio::test]
+async fn cancel_while_connecting_stops_the_send() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    b.node.shutdown().await; // B is gone: connecting will hang until the timeout
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("x.txt"), b"x");
+    let mut ev = a.node.events();
+    let an = a.node.clone();
+    tokio::spawn(async move {
+        while let Ok(e) = ev.recv().await {
+            if let Event::Started { transfer } = e {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(an.cancel(&transfer.id), "cancel must find the transfer while it connects");
+                return;
+            }
+        }
+    });
+    let start = std::time::Instant::now();
+    let err = a.node.send_paths(b.node.id(), &[src.path().join("x.txt")]).await.unwrap_err();
+    assert!(matches!(err.downcast_ref::<TransferError>(), Some(TransferError::Cancelled)), "{err:#}");
+    assert!(start.elapsed() < Duration::from_secs(8), "cancel took {:?}", start.elapsed());
+}
+
+/// Regression: the receiver's "accept?" prompt stayed open after the sender
+/// cancelled.
+#[tokio::test]
+async fn sender_cancel_withdraws_the_prompt() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Ask).await;
+    pair_up(&a.node, &b.node).await;
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("x.txt"), b"x");
+    let mut aev = a.node.events();
+    let an = a.node.clone();
+    tokio::spawn(async move {
+        while let Ok(e) = aev.recv().await {
+            if let Event::Started { transfer } = e {
+                tokio::time::sleep(Duration::from_millis(1500)).await; // B is showing its prompt
+                an.cancel(&transfer.id);
+                return;
+            }
+        }
+    });
+    let mut bev = b.node.events();
+    let paths = [src.path().join("x.txt")];
+    let send = a.node.send_paths(b.node.id(), &paths);
+    let withdrawn = async {
+        let mut asked = None;
+        loop {
+            match bev.recv().await.unwrap() {
+                Event::Incoming { transfer } => asked = Some(transfer.id),
+                Event::Cancelled { id } if Some(&id) == asked.as_ref() => return,
+                _ => {}
+            }
+        }
+    };
+    let (res, ()) = tokio::time::timeout(T, async { tokio::join!(send, withdrawn) }).await.expect("prompt withdrawn");
+    assert!(res.is_err());
+    assert!(b.node.pending_offers().is_empty());
+}
+
+/// Regression: if the sender missed the final "done" message and retried,
+/// everything was sent again and saved as a duplicate "name (1)".
+#[tokio::test]
+async fn retry_of_finished_transfer_is_not_duplicated() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("once.txt"), b"once");
+    let sel = transfer::collect(&[src.path().join("once.txt")]).unwrap();
+    let id: proto::TransferId = [5; 16];
+    a.node.send_selection_with_id(b.node.id(), sel.clone(), None, Some(id)).await.unwrap();
+    a.node.send_selection_with_id(b.node.id(), sel, None, Some(id)).await.unwrap();
+    assert!(b.dl.join("once.txt").exists());
+    assert!(!b.dl.join("once (1).txt").exists());
+}
+
+#[tokio::test]
+async fn hidden_device_refuses_pairing() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = NodeConfig::new(dir.path().join("data"));
+    c.advertise = false;
+    c.download_dir = dir.path().join("dl");
+    let hidden = Node::start(c).await.unwrap();
+    link(&a.node, &hidden);
+    let err = tokio::time::timeout(T, a.node.pair(hidden.id())).await.unwrap().unwrap_err();
+    assert!(format!("{err:#}").contains("isn't accepting pairing"), "{err:#}");
+    assert!(!hidden.is_paired(&a.node.id()));
+}
+
+/// Regression: forgetting a device didn't stop a transfer it was running.
+#[tokio::test]
+async fn forgetting_stops_a_running_transfer() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("big.bin"), &pattern(256 * 1024 * 1024, 9));
+    let mut ev = b.node.events();
+    let (bn, aid) = (b.node.clone(), a.node.id());
+    tokio::spawn(async move {
+        while let Ok(e) = ev.recv().await {
+            if let Event::Progress { done, .. } = e {
+                if done > 0 {
+                    bn.forget(&aid).unwrap();
+                    return;
+                }
+            }
+        }
+    });
+    let err = tokio::time::timeout(T, a.node.send_paths(b.node.id(), &[src.path().join("big.bin")]))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("pair them again"), "{err:#}");
+    assert!(!b.dl.join("big.bin").exists());
 }

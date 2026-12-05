@@ -20,6 +20,7 @@ pub struct TransferInfo {
     pub peer: EndpointId,
     pub peer_name: String,
     pub files: u64,
+    pub folders: u64,
     pub total_bytes: u64,
     /// Top-level item names (first few), for display.
     pub names: Vec<String>,

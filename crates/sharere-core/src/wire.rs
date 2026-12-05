@@ -29,6 +29,13 @@ pub async fn write_frame<T: Serialize>(send: &mut SendStream, msg: &T) -> Result
 /// Reads one frame. Returns `Ok(None)` if the stream ended cleanly before a
 /// new frame started.
 pub async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<Option<T>> {
+    read_frame_max(recv, MAX_FRAME).await
+}
+
+/// Like [`read_frame`] with a caller-chosen size limit. The body is read in
+/// chunks, so memory grows only as data actually arrives — announcing a
+/// huge length costs a peer nothing on our side.
+pub async fn read_frame_max<T: DeserializeOwned>(recv: &mut RecvStream, max: usize) -> Result<Option<T>> {
     let mut len = [0u8; 4];
     match recv.read_exact(&mut len).await {
         Ok(()) => {}
@@ -36,11 +43,18 @@ pub async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<Op
         Err(e) => return Err(e).context("reading frame length"),
     }
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME {
-        bail!("peer sent an oversized frame ({len} bytes)");
+    if len > max.min(MAX_FRAME) {
+        bail!("peer sent an oversized message ({len} bytes)");
     }
-    let mut buf = vec![0u8; len];
-    recv.read_exact(&mut buf).await.context("reading frame body")?;
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    while buf.len() < len {
+        let chunk = recv
+            .read_chunk(len - buf.len())
+            .await
+            .context("reading frame body")?
+            .context("peer closed the stream in the middle of a message")?;
+        buf.extend_from_slice(&chunk);
+    }
     let msg = postcard::from_bytes(&buf).context("decoding message")?;
     Ok(Some(msg))
 }
@@ -48,6 +62,16 @@ pub async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<Op
 /// Reads one frame and fails if the stream ended instead.
 pub async fn expect_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
     read_frame(recv).await?.context("peer closed the stream unexpectedly")
+}
+
+/// [`expect_frame`] with a size limit.
+pub async fn expect_frame_max<T: DeserializeOwned>(recv: &mut RecvStream, max: usize) -> Result<T> {
+    read_frame_max(recv, max).await?.context("peer closed the stream unexpectedly")
+}
+
+/// Encoded size of a message, to check it fits in a frame before sending.
+pub fn encoded_len<T: Serialize>(msg: &T) -> Result<usize> {
+    Ok(postcard::experimental::serialized_size(msg)?)
 }
 
 /// How long to wait when connecting before giving up.

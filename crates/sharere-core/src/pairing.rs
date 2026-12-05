@@ -8,19 +8,24 @@
 //!
 //! ```text
 //! I → R  Start   { name, os, commit = blake3(nonce_i) }
-//! R → I  Nonce   { name, os, nonce_r }
+//! R → I  Nonce   { name, os, nonce_r }        (after a short delay, see below)
 //! I → R  Reveal  { nonce_i }                 (R checks the commitment)
 //!        both show code(id_i, id_r, nonce_i, nonce_r) and ask the user
 //! I → R  Decision{ accept }   R → I  Decision{ accept }
 //! ```
 //! Each side saves the other only if *both* users confirmed.
+//!
+//! An initiator learns the code before revealing, so it could silently
+//! abandon attempts until it gets a code it likes. The responder therefore
+//! waits before every `Nonce`, and longer after each abandoned attempt,
+//! which caps such guessing at a few dozen tries per pairing window.
 
 use std::{
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use iroh::{
     endpoint::{Connection, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
@@ -39,8 +44,18 @@ use crate::{
 };
 
 pub const ALPN: &[u8] = b"sharere/pair/1";
-/// How long each side has to confirm the code.
+/// How long each user has to confirm the code.
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
+/// Extra time to wait for the other side's decision after our deadline.
+const DECISION_GRACE: Duration = Duration::from_secs(10);
+/// Pairing messages are tiny.
+const MAX_MSG: usize = 1024;
+/// Time allowed for each handshake step before the code is shown.
+const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Base delay before the responder reveals its nonce.
+const NONCE_DELAY: Duration = Duration::from_secs(1);
+/// Cap on the extra delay after abandoned attempts.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Msg {
@@ -68,10 +83,16 @@ fn now() -> u64 {
 }
 
 async fn next(recv: &mut RecvStream) -> Result<Msg> {
-    wire::expect_frame(recv).await
+    wire::expect_frame_max(recv, MAX_MSG).await
 }
 
-/// Shows the code to the local user and exchanges decisions.
+async fn next_step(recv: &mut RecvStream) -> Result<Msg> {
+    tokio::time::timeout(STEP_TIMEOUT, next(recv)).await.map_err(|_| anyhow!("the other device stopped responding"))?
+}
+
+/// Shows the code to the local user and exchanges decisions. Always
+/// dismisses the prompt and reports [`Event::PairFinished`], whatever
+/// happens to the connection.
 #[allow(clippy::too_many_arguments)]
 async fn confirm_and_exchange(
     shared: &Shared,
@@ -84,40 +105,42 @@ async fn confirm_and_exchange(
     code: String,
 ) -> Result<PairedDevice> {
     let pair_id = hex(&rand::random::<[u8; 16]>());
-    let (tx, rx) = oneshot::channel();
+    let (tx, mut rx) = oneshot::channel();
     shared.pending_pairs.lock().unwrap().insert(pair_id.clone(), tx);
     shared.emit(Event::PairCode { pair_id: pair_id.clone(), peer, peer_name: peer_name.clone(), code });
 
-    // Wait for our user while also listening for the other side's
-    // decision: if they decline first, our prompt is dismissed right away.
-    let mut rx = rx;
-    let mut theirs_fut = Box::pin(tokio::time::timeout(CONFIRM_TIMEOUT + Duration::from_secs(10), next(recv)));
-    let accepted =
-        |m: &Result<Result<Msg>, tokio::time::error::Elapsed>| matches!(m, Ok(Ok(Msg::Decision { accept: true })));
-    let (mine, theirs) = tokio::select! {
-        d = tokio::time::timeout(CONFIRM_TIMEOUT, &mut rx) => {
+    // One deadline for the whole confirmation, the same length on both
+    // sides; we wait a little longer for the other side's answer than we
+    // give our own user, so a late "yes" here can't pair only one side.
+    let deadline = tokio::time::Instant::now() + CONFIRM_TIMEOUT;
+    let mut theirs_fut = Box::pin(tokio::time::timeout_at(deadline + DECISION_GRACE, next(recv)));
+    let said_yes = |m: &Result<Result<Msg>, tokio::time::error::Elapsed>| -> bool {
+        matches!(m, Ok(Ok(Msg::Decision { accept: true })))
+    };
+    // (mine, theirs, whether the other side said "no" first)
+    let (mine, theirs, they_first) = tokio::select! {
+        d = tokio::time::timeout_at(deadline, &mut rx) => {
             let mine = matches!(d, Ok(Ok(true)));
-            wire::write_frame(send, &Msg::Decision { accept: mine }).await?;
-            let theirs = mine && accepted(&theirs_fut.await);
-            (mine, theirs)
+            let sent = wire::write_frame(send, &Msg::Decision { accept: mine }).await.is_ok();
+            let theirs = mine && sent && said_yes(&theirs_fut.await);
+            (mine, theirs, false)
         }
         t = &mut theirs_fut => {
-            let theirs = accepted(&t);
-            let mine = theirs && matches!(tokio::time::timeout(CONFIRM_TIMEOUT, &mut rx).await, Ok(Ok(true)));
-            wire::write_frame(send, &Msg::Decision { accept: mine }).await?;
-            (mine, theirs)
+            let theirs = said_yes(&t);
+            let mine = theirs && matches!(tokio::time::timeout_at(deadline, &mut rx).await, Ok(Ok(true)));
+            let sent = wire::write_frame(send, &Msg::Decision { accept: mine }).await.is_ok();
+            (mine && sent, theirs, !theirs)
         }
     };
     shared.pending_pairs.lock().unwrap().remove(&pair_id);
     let _ = send.finish();
     let result = if mine && theirs {
         let dev = PairedDevice { id: peer, name: peer_name, os: peer_os, paired_at: now(), last_addrs: vec![] };
-        store.upsert(dev.clone())?;
-        Ok(dev)
-    } else if !mine {
-        Err(anyhow::anyhow!("pairing was not confirmed on this device"))
+        store.upsert(dev.clone()).map(|_| dev)
+    } else if they_first || mine {
+        Err(anyhow!("pairing was cancelled or not confirmed on the other device"))
     } else {
-        Err(anyhow::anyhow!("pairing was not confirmed on the other device"))
+        Err(anyhow!("pairing was not confirmed on this device"))
     };
     shared.emit(Event::PairFinished {
         pair_id,
@@ -140,17 +163,20 @@ pub async fn pair(
     let conn = wire::connect(endpoint, addr, ALPN).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
     let nonce_i: [u8; 32] = rand::random();
-    let me = &shared.config.device_name;
-    wire::write_frame(
-        &mut send,
-        &Msg::Start { name: me.clone(), os: std::env::consts::OS.into(), commit: *blake3::hash(&nonce_i).as_bytes() },
-    )
-    .await?;
-    let (name, os, nonce_r) = match tokio::time::timeout(CONFIRM_TIMEOUT, next(&mut recv)).await {
+    let start = Msg::Start {
+        name: shared.device_name(),
+        os: std::env::consts::OS.into(),
+        commit: *blake3::hash(&nonce_i).as_bytes(),
+    };
+    wire::write_frame(&mut send, &start).await?;
+    // The responder may delay its answer (see the module docs).
+    let reply = tokio::time::timeout(MAX_BACKOFF + STEP_TIMEOUT, next(&mut recv)).await;
+    let (name, os, nonce_r) = match reply {
         Ok(Ok(Msg::Nonce { name, os, nonce })) => (clean_name(&name), clean_name(&os), nonce),
-        Ok(Ok(Msg::Decision { .. })) => bail!("the other device declined pairing"),
+        Ok(Ok(Msg::Decision { .. })) | Ok(Err(_)) => {
+            bail!("the other device isn't accepting pairing right now (it may be hidden or busy pairing)")
+        }
         Ok(Ok(_)) => bail!("unexpected pairing message"),
-        Ok(Err(e)) => return Err(e).context("the other device declined pairing"),
         Err(_) => bail!("the other device didn't answer"),
     };
     wire::write_frame(&mut send, &Msg::Reveal { nonce: nonce_i }).await?;
@@ -186,27 +212,52 @@ impl ProtocolHandler for PairHandler {
     }
 }
 
+async fn refuse(send: &mut SendStream) {
+    let _ = wire::write_frame(send, &Msg::Decision { accept: false }).await;
+    let _ = send.finish();
+}
+
 async fn respond(shared: &Arc<Shared>, store: &Store, my_id: EndpointId, conn: &Connection) -> Result<()> {
     let peer = conn.remote_id();
+    // Everything before the lock is time-limited, so an idle connection
+    // can't block pairing for everyone else.
+    let (mut send, mut recv) = tokio::time::timeout(STEP_TIMEOUT, conn.accept_bi()).await??;
+    let Msg::Start { name, os, commit } = next_step(&mut recv).await? else {
+        bail!("unexpected pairing message");
+    };
+    // A hidden device doesn't take pairing requests.
+    if !shared.config.advertise {
+        refuse(&mut send).await;
+        bail!("hidden: pairing request refused");
+    }
     // One pairing at a time keeps the UI simple and limits spam.
     let Ok(_busy) = shared.pairing_busy.try_lock() else {
+        refuse(&mut send).await;
         bail!("already pairing with another device");
     };
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    let Msg::Start { name, os, commit } = tokio::time::timeout(Duration::from_secs(10), next(&mut recv)).await?? else {
-        bail!("unexpected pairing message");
-    };
     let (name, os) = (clean_name(&name), clean_name(&os));
+
+    // Slow down code guessing: always a short pause, longer after attempts
+    // that were abandoned before the reveal.
+    let aborts = *shared.pairing_aborts.lock().unwrap();
+    let delay = (NONCE_DELAY * 2u32.saturating_pow(aborts.min(5))).min(MAX_BACKOFF);
+    tokio::time::sleep(delay).await;
+
     let nonce_r: [u8; 32] = rand::random();
-    let me = &shared.config.device_name;
-    wire::write_frame(&mut send, &Msg::Nonce { name: me.clone(), os: std::env::consts::OS.into(), nonce: nonce_r })
-        .await?;
-    let Msg::Reveal { nonce: nonce_i } = tokio::time::timeout(Duration::from_secs(10), next(&mut recv)).await?? else {
-        bail!("unexpected pairing message");
+    let nonce = Msg::Nonce { name: shared.device_name(), os: std::env::consts::OS.into(), nonce: nonce_r };
+    wire::write_frame(&mut send, &nonce).await?;
+    let started = Instant::now();
+    let revealed = match next_step(&mut recv).await {
+        Ok(Msg::Reveal { nonce }) if blake3::hash(&nonce).as_bytes() == &commit => Some(nonce),
+        _ => None,
     };
-    if blake3::hash(&nonce_i).as_bytes() != &commit {
-        bail!("pairing commitment mismatch");
-    }
+    let Some(nonce_i) = revealed else {
+        let mut a = shared.pairing_aborts.lock().unwrap();
+        *a = a.saturating_add(1);
+        tracing::warn!(%peer, aborted_attempts = *a, "pairing attempt abandoned before the reveal");
+        bail!("pairing handshake abandoned after {:?}", started.elapsed());
+    };
+    *shared.pairing_aborts.lock().unwrap() = 0;
     let code = code(&peer, &my_id, &nonce_i, &nonce_r);
     confirm_and_exchange(shared, store, &mut send, &mut recv, peer, name, os, code).await?;
     let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;

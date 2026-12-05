@@ -32,7 +32,7 @@ Received text is copied straight to your clipboard.
 - **Visible to my devices on this network**: turn this off on public Wi-Fi.
 - **Open Sharere when I log in**.
 
-Only one copy of Sharere can run per computer (the app *or* the `sharere`
+Only one copy of Sharere can run per computer (the app *or* the `sharere-cli`
 command-line tool); use `--data-dir` to run a separate test identity.
 
 ### If a laptop doesn't show up
@@ -52,7 +52,7 @@ command-line tool); use `--data-dir` to run a separate test identity.
 | Piece | What it does |
 |---|---|
 | `crates/sharere-core` | All the logic, without any UI. It runs one [iroh](https://iroh.computer) QUIC endpoint per device with relays disabled, and finds other devices with mDNS (`_sharere._udp.local`). |
-| `crates/sharere-cli` | The `sharere` command-line tool: `listen`, `pair`, `send`, `devices`, `forget`, `bench`. |
+| `crates/sharere-cli` | The `sharere-cli` command-line tool: `listen`, `pair`, `send`, `devices`, `forget`, `bench`. |
 | `apps/desktop` | The Tauri 2 desktop app. The window is only for display. File data never goes through it. |
 
 - **Identity:** each laptop generates an ed25519 key on first run. Its public
@@ -117,12 +117,12 @@ run it from the Actions tab or push a tag such as `v0.1.0`.
 
 ```sh
 # laptop A
-sharere listen
+sharere-cli listen
 # laptop B
-sharere devices            # find laptop A
-sharere pair "Laptop A"    # confirm the code on both
-sharere send "Laptop A" ~/Movies/video.mp4 ~/Documents/Project
-sharere bench "Laptop A"   # raw network speed
+sharere-cli devices            # find laptop A
+sharere-cli pair "Laptop A"    # confirm the code on both
+sharere-cli send "Laptop A" ~/Movies/video.mp4 ~/Documents/Project
+sharere-cli bench "Laptop A"   # raw network speed
 ```
 
 To run two copies on one machine for testing, give each its own

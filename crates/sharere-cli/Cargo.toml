@@ -5,8 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+# Not "sharere": the desktop app's program is "Sharere", and macOS and
+# Windows treat those as the same file name.
 [[bin]]
-name = "sharere"
+name = "sharere-cli"
 path = "src/main.rs"
 
 [dependencies]

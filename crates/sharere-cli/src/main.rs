@@ -1,4 +1,12 @@
-use std::{collections::VecDeque, path::PathBuf, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -9,7 +17,7 @@ use sharere_core::{
 use tokio::{io::AsyncBufReadExt, sync::mpsc};
 
 #[derive(Parser)]
-#[command(name = "sharere", version, about = "AirDrop-style file sharing between your laptops")]
+#[command(name = "sharere-cli", version, about = "AirDrop-style file sharing between your laptops")]
 struct Cli {
     /// Data directory (identity key, settings). Use different ones to run two
     /// instances on the same machine.
@@ -150,14 +158,15 @@ impl Prompt {
     }
 }
 
-/// Reads stdin lines in the background. Lines typed while no prompt is
-/// open are thrown away, so they can't answer a prompt that appears later.
-fn stdin_lines() -> mpsc::UnboundedReceiver<(std::time::Instant, String)> {
-    let (tx, rx) = mpsc::unbounded_channel();
+/// Reads stdin lines in the background and passes them on only while
+/// `wanted` is set (a prompt is on screen). Anything typed earlier is thrown
+/// away, so it can't answer a prompt that appears later.
+fn stdin_lines(wanted: Arc<AtomicBool>) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel(8);
     tokio::spawn(async move {
         let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
         while let Ok(Some(l)) = lines.next_line().await {
-            if tx.send((std::time::Instant::now(), l)).is_err() {
+            if wanted.load(Ordering::SeqCst) && tx.send(l).await.is_err() {
                 break;
             }
         }
@@ -172,18 +181,21 @@ async fn listen(node: &Node) -> Result<()> {
     println!("Press Ctrl-C to stop.\n");
     let mut devices = node.devices();
     let mut events = node.events();
-    let mut input = stdin_lines();
+    let wanted = Arc::new(AtomicBool::new(false));
+    let mut input = stdin_lines(wanted.clone());
+    let mut input_open = true;
     // Prompts are answered one at a time, in order.
     let mut queue: VecDeque<Prompt> = VecDeque::new();
-    let mut shown_at: Option<std::time::Instant> = None;
+    let mut shown = false;
     let mut last_print = std::time::Instant::now();
     loop {
-        if shown_at.is_none() {
+        if !shown {
             if let Some(p) = queue.front() {
                 p.show();
-                shown_at = Some(std::time::Instant::now());
+                shown = true;
             }
         }
+        wanted.store(shown, Ordering::SeqCst);
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
             changed = devices.changed() => {
@@ -194,11 +206,12 @@ async fn listen(node: &Node) -> Result<()> {
                     println!("  {}", device_line(d));
                 }
             }
-            line = input.recv() => {
-                let Some((at, line)) = line else { continue };
-                let Some(since) = shown_at else { continue }; // no prompt open: ignore
-                if at < since {
-                    continue; // typed before this prompt appeared
+            line = input.recv(), if input_open => {
+                // Input closed (e.g. running in the background): prompts
+                // simply time out.
+                let Some(line) = line else { input_open = false; continue };
+                if !shown {
+                    continue;
                 }
                 let yes = matches!(line.trim(), "y" | "Y" | "yes");
                 match queue.pop_front() {
@@ -206,7 +219,7 @@ async fn listen(node: &Node) -> Result<()> {
                     Some(Prompt::Pair { id, .. }) => { node.confirm_pair(&id, yes); }
                     None => {}
                 }
-                shown_at = None;
+                shown = false;
                 println!("{}", if yes { "OK." } else { "Declined." });
             }
             ev = events.recv() => {
@@ -223,8 +236,8 @@ async fn listen(node: &Node) -> Result<()> {
                         // Drop the prompt if the other side gave up first.
                         let front = matches!(queue.front(), Some(Prompt::Pair { id, .. }) if *id == pair_id);
                         queue.retain(|p| !matches!(p, Prompt::Pair { id, .. } if *id == pair_id));
-                        if front && shown_at.is_some() {
-                            shown_at = None;
+                        if front {
+                            shown = false;
                         }
                         if success {
                             println!("Paired!");
@@ -235,8 +248,8 @@ async fn listen(node: &Node) -> Result<()> {
                     Event::Declined { id, .. } | Event::Cancelled { id } => {
                         let front = matches!(queue.front(), Some(Prompt::Transfer(t)) if t.id == id);
                         queue.retain(|p| !matches!(p, Prompt::Transfer(t) if t.id == id));
-                        if front && shown_at.is_some() {
-                            shown_at = None;
+                        if front && shown {
+                            shown = false;
                             println!("(The offer was withdrawn.)");
                         }
                     }
@@ -304,7 +317,7 @@ async fn devices(node: &Node, wait: u64) -> Result<()> {
     let map = node.devices().borrow().clone();
     if map.is_empty() {
         println!("No Sharere devices found on this network.");
-        println!("Make sure the other laptop is running `sharere listen` on the same Wi-Fi.");
+        println!("Make sure the other laptop has Sharere open (or `sharere-cli listen` running) on the same Wi-Fi.");
     }
     for d in map.values() {
         println!("{}  {}", d.id, device_line(d));
@@ -328,7 +341,8 @@ async fn pair(node: &Node, target: &str) -> Result<()> {
     let n = node.clone();
     let mut task = tokio::spawn(async move { n.pair(id).await });
     println!("Contacting {}...", short(&id));
-    let mut input = stdin_lines();
+    let wanted = Arc::new(AtomicBool::new(false));
+    let mut input = stdin_lines(wanted.clone());
     loop {
         tokio::select! {
             r = &mut task => {
@@ -347,14 +361,9 @@ async fn pair(node: &Node, target: &str) -> Result<()> {
                     println!("\nPairing code: {code}");
                     println!("Check that {peer_name} shows the same code, and confirm there too.");
                     println!("Same code? [y/N]");
-                    let shown = std::time::Instant::now();
-                    let yes = loop {
-                        match input.recv().await {
-                            Some((at, _)) if at < shown => continue,
-                            Some((_, l)) => break matches!(l.trim(), "y" | "Y" | "yes"),
-                            None => break false,
-                        }
-                    };
+                    wanted.store(true, Ordering::SeqCst);
+                    let yes = matches!(input.recv().await.as_deref().map(str::trim), Some("y" | "Y" | "yes"));
+                    wanted.store(false, Ordering::SeqCst);
                     node.confirm_pair(&pair_id, yes);
                     if yes { println!("Waiting for the other device..."); }
                 }

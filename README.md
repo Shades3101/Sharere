@@ -80,8 +80,9 @@ command-line tool); use `--data-dir` to run a separate test identity.
   - names invalid on any OS (`CON`, `a:b`, a trailing dot) are rejected;
   - names that differ only in case (or only in how accents are encoded) are
     rejected, and a received file never replaces another;
-  - names with invisible or text-direction characters (used to disguise
-    `.exe` as `.pdf`) are rejected;
+  - names with text-direction or other invisible characters (used to
+    disguise `.exe` as `.pdf`) are rejected; the joiners that emoji and
+    some languages (Persian, Hindi…) need are fine;
   - control messages have a size limit;
   - there must be enough free disk space before a transfer is accepted.
 

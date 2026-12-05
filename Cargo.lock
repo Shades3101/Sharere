@@ -5145,6 +5145,7 @@ dependencies = [
  "libc",
  "rand 0.9.5",
  "sharere-core",
+ "tempfile",
  "tokio",
  "tracing-subscriber",
 ]

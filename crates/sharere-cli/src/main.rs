@@ -164,9 +164,10 @@ impl Prompt {
 /// away, so it can't answer a prompt that appears later.
 fn stdin_lines(wanted: Arc<AtomicBool>) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel(8);
-    // Started in the background (`listen &`), reading the terminal would
-    // stop the whole process (SIGTTIN). With that signal ignored, the read
-    // fails instead: input counts as closed and prompts simply time out.
+    // Started in the background (`listen &`, or Ctrl-Z then `bg`), reading
+    // the terminal would stop the whole process (SIGTTIN). With that signal
+    // ignored, the read fails instead. The reader then waits and tries
+    // again, so prompts can be answered once the job is back (`fg`).
     #[cfg(unix)]
     // SAFETY: only changes how this process handles SIGTTIN.
     unsafe {
@@ -176,13 +177,34 @@ fn stdin_lines(wanted: Arc<AtomicBool>) -> mpsc::Receiver<String> {
     // interrupted, and tokio would wait for it (for Enter) before exiting.
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
-            let Ok(l) = line else { break };
+            let l = match line {
+                Ok(l) => l,
+                Err(_) if in_background() => {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                // Input is really gone: prompts simply time out.
+                Err(_) => break,
+            };
             if wanted.load(Ordering::SeqCst) && tx.blocking_send(l).is_err() {
                 break;
             }
         }
     });
     rx
+}
+
+/// Whether this process is a background job of the terminal it reads from.
+#[cfg(unix)]
+fn in_background() -> bool {
+    // SAFETY: two queries without side effects.
+    let (foreground, own) = unsafe { (libc::tcgetpgrp(0), libc::getpgrp()) };
+    foreground != -1 && foreground != own
+}
+
+#[cfg(not(unix))]
+fn in_background() -> bool {
+    false
 }
 
 async fn listen(node: &Node) -> Result<()> {
@@ -220,8 +242,8 @@ async fn listen(node: &Node) -> Result<()> {
                 }
             }
             line = input.recv(), if input_open => {
-                // Input closed (e.g. running in the background): prompts
-                // simply time out.
+                // Input closed (e.g. stdin was not a terminal and ended):
+                // prompts simply time out.
                 let Some(line) = line else { input_open = false; continue };
                 if !shown {
                     continue;

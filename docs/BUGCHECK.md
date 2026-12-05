@@ -1,7 +1,7 @@
 # Sharere Phase 1: bug check report (M5)
 
 Date: 5 December 2026. Covers Phase 1 (same network only). The fixes are in
-commits `f17c5ec` to `65b0145`.
+commits from `f17c5ec` on; the last one is the round-4 fix.
 
 ## Summary
 
@@ -10,13 +10,14 @@ commits `f17c5ec` to `65b0145`.
 | Review round 1: 6 areas, each finding challenged by 3 independent checkers | **64 bugs confirmed** (1 critical, 3 high, 35 medium, 25 low). 63 fixed, 1 kept as a known limitation. 20 more findings were reported but never challenged (round cap); each was checked by hand: 19 were already fixed, 1 was fixed afterwards. |
 | Review round 2: the fixes themselves, looking for regressions | **26 more problems found and fixed** (12 upheld by both checkers, 14 judged by hand after the checkers hit a usage limit), plus 1 found in self-review. 2 findings rejected. See [Review round 2](#review-round-2). |
 | Review round 3: the round-2 fixes | **9 more problems confirmed by both checkers** (all low severity) **and fixed**, plus 1 test-timing margin. Nothing rejected. See [Review round 3](#review-round-3). |
+| Review round 4: the round-3 fixes | **1 more problem confirmed by both checkers** (low severity, CLI only: a side effect of a round-3 fix) **and fixed**, with two new terminal tests. See [Review round 4](#review-round-4). |
 | Bugs found by running the app and stress tests | 13 found and fixed (list below). |
 | Dependency scan (`cargo audit`, 711 crates) | **No known vulnerabilities.** Warnings only (details below). |
 | Fuzzing, at least one hour per run | No crash or hang in Sharere. Two runs failed, both because a **test** expected Sharere to accept names it deliberately refuses. The tests were corrected. **The final hour, on the round-2 code (`91ec4c7`): 43 full passes, 0 failures.** |
 | Property test: random folder trees sent and compared byte for byte | Passes (300 trees per run, repeated for an hour). |
 | Stress tests on one Mac | All passed (table below). |
 | Compiles on Windows and Linux | `clippy -D warnings` is clean for the core, the CLI, the tests and the desktop app on both. This was a cross-check from macOS (see "What could not be tested"). |
-| Automated tests | **75 Rust tests**, all passing: 32 unit, 6 fuzz/property, 37 end-to-end. Plus **12 window checks** (headless Chrome against a fake backend, `apps/desktop/ui-tests/run.sh`), all passing. |
+| Automated tests | **77 Rust tests**, all passing: 32 unit, 6 fuzz/property, 37 end-to-end, 2 in a real terminal (Linux and macOS). Plus **12 window checks** (headless Chrome against a fake backend, `apps/desktop/ui-tests/run.sh`), all passing. |
 
 ## How the review worked
 
@@ -277,12 +278,22 @@ Before the round started, two more tests that could not pass on Windows were fix
 | Spoofed addresses announced next to the real one still reached `devices.json` (and pairing saved announced addresses). | Only the address the hello actually came from is saved, also after pairing. | Code review. |
 | An in-process restart still lost the fixed port when a send was scanning or waiting for more than 3 s. | Shutdown stops waiting outgoing sends (after closing connections, so receivers keep partial data). | `stopping_sends_leaves_receives_alone` |
 | The bind retry waited 3 s for *any* busy port and never replaced a saved port another program holds. | It only waits for a port this process just released; otherwise it uses a new port at once and saves it. | `busy_saved_port_is_replaced_at_once` |
-| CLI: `sharere-cli listen &` was stopped by the terminal ("suspended (tty input)"). | Background terminal reads now fail quietly; prompts time out. | Verified by hand in a pseudo-terminal: old build "Stopped (tty input)", new one keeps running. |
+| CLI: `sharere-cli listen &` was stopped by the terminal ("suspended (tty input)"). | Background terminal reads now fail instead of stopping the process (round 4 made input work again after `fg`). | Verified by hand in a pseudo-terminal: old build "Stopped (tty input)", new one keeps running. Since round 4 also `background_listen_answers_prompts_after_fg`, which fails on the old build (the question never appears). |
 | CLI: `pair` kept asking "Same code?" after the other device had declined or left. | The question is dropped when the pairing ends. | Verified by hand: old build exited after 41 s (when its input closed), new one after 10 s. |
 | CLI: declining an offer printed "Declined." and then "Transfer cancelled." | The declined event of an offer the user just declined is not reported again. | Code review. |
 | Desktop: double-clicking "Try again" on the startup-error banner restarted the node the first click had just started. | The command only starts a stopped node; the buttons are disabled while it runs. | Window check "Try again restarts once" |
 | (Split) `offline_device_fails_fast` left about 1 s of slack on a slow CI machine. | The limit is now 20 s (4 s discovery wait + 10 s connect timeout + slack). | — |
 
+## Review round 4
+
+Three reviewers read the round-3 fixes, and each finding went to two skeptics. All five agents ran. Two reviewers found nothing. One finding was upheld by both skeptics, who rated it low (the reviewer said medium). It was fixed.
+
+| Bug | Fix | Check |
+|---|---|---|
+| CLI: the round-3 fix for `listen &` made a background read fail, and the reader then stopped for good. After `fg` (or Ctrl-Z, `bg`, `fg`) prompts were still shown, but typed answers were ignored: an offer in Ask mode was declined after 2 minutes, and a pairing request could not be confirmed. | While the process is a background job of its terminal, a failed read waits ¼ s and tries again. Only real end of input stops the reader. | `background_listen_answers_prompts_after_fg` and `suspended_listen_answers_prompts_after_fg`: a real pseudo-terminal, interactive bash with job control, a second device asking to pair while the job is in the background, and the answer typed after `fg`. Both fail without the fix (the answer is never read). |
+
 ### Status of "two clean rounds in a row"
 
-Round 3 still found problems, though much smaller ones than round 2 (all low severity, mostly edge cases in the CLI and in rare timing). By the plan's rule, more rounds would be needed until two in a row find nothing new.
+The number of new problems per round: 64, then 26, then 9, then 1. Rounds 2 to 4 each reviewed the previous round's fixes, and every later finding was smaller than the one before. Round 4's only finding was a side effect of a round-3 fix, in the command-line tool.
+
+The plan's rule is not met yet. It asks for two rounds in a row that find nothing new, and round 4 still found one problem.

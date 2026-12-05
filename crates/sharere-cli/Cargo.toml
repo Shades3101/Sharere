@@ -1,0 +1,17 @@
+[package]
+name = "sharere-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sharere"
+path = "src/main.rs"
+
+[dependencies]
+sharere-core = { path = "../sharere-core" }
+tokio.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing-subscriber.workspace = true

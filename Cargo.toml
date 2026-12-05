@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/sharere-core", "crates/sharere-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+
+[workspace.dependencies]
+iroh = "=1.6.0"
+iroh-mdns-address-lookup = "=0.6.1"
+tokio = { version = "1.49", features = ["full"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["alloc"] }
+blake3 = "1.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive", "env"] }
+rand = "0.9"
+n0-future = "0.3"
+dirs = "6"
+hostname = "0.4"

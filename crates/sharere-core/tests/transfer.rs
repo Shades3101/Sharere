@@ -29,12 +29,7 @@ async fn peer(name: &str, mode: AcceptMode) -> Peer {
 }
 
 fn loopback(n: &Node) -> SocketAddr {
-    let port = n
-        .local_addrs()
-        .iter()
-        .find(|a| a.is_ipv4())
-        .expect("an IPv4 address")
-        .port();
+    let port = n.local_addrs().iter().find(|a| a.is_ipv4()).expect("an IPv4 address").port();
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
@@ -100,7 +95,8 @@ async fn sends_files_and_folders() {
     write(&src.path().join("Album/deep/er/two.txt"), b"two");
     write(&src.path().join("Album/empty.txt"), b"");
     std::fs::create_dir_all(src.path().join("Album/empty-dir")).unwrap();
-    filetime::set_file_mtime(src.path().join("Album/one.txt"), filetime::FileTime::from_unix_time(1_600_000_000, 0)).unwrap();
+    filetime::set_file_mtime(src.path().join("Album/one.txt"), filetime::FileTime::from_unix_time(1_600_000_000, 0))
+        .unwrap();
 
     let paths = vec![src.path().join("big.bin"), src.path().join("Album")];
     tokio::time::timeout(T, a.node.send_paths(b.node.id(), &paths)).await.unwrap().unwrap();
@@ -110,7 +106,8 @@ async fn sends_files_and_folders() {
     assert_eq!(std::fs::read(b.dl.join("Album/deep/er/two.txt")).unwrap(), b"two");
     assert_eq!(std::fs::read(b.dl.join("Album/empty.txt")).unwrap(), b"");
     assert!(b.dl.join("Album/empty-dir").is_dir());
-    let mtime = filetime::FileTime::from_last_modification_time(&std::fs::metadata(b.dl.join("Album/one.txt")).unwrap());
+    let mtime =
+        filetime::FileTime::from_last_modification_time(&std::fs::metadata(b.dl.join("Album/one.txt")).unwrap());
     assert_eq!(mtime.unix_seconds(), 1_600_000_000);
     // Partial folder is cleaned up.
     let leftovers: Vec<_> = std::fs::read_dir(b.dl.join(transfer::PARTIAL_DIR)).unwrap().collect();
@@ -172,9 +169,7 @@ async fn ask_mode_accept_and_decline() {
                 }
             }
         });
-        let res = tokio::time::timeout(T, a.node.send_paths(b.node.id(), &[src.path().join("x.txt")]))
-            .await
-            .unwrap();
+        let res = tokio::time::timeout(T, a.node.send_paths(b.node.id(), &[src.path().join("x.txt")])).await.unwrap();
         responder.await.unwrap();
         if accept {
             res.unwrap();
@@ -256,7 +251,12 @@ async fn rejects_path_traversal() {
         let offer = Offer {
             transfer_id: [1; 16],
             sender_name: "evil".into(),
-            entries: vec![Entry { path: bad.into(), kind: EntryKind::File { size: 4 }, mtime: None, executable: false }],
+            entries: vec![Entry {
+                path: bad.into(),
+                kind: EntryKind::File { size: 4 },
+                mtime: None,
+                executable: false,
+            }],
             text: None,
         };
         wire::write_frame(&mut s, &offer).await.unwrap();
@@ -378,4 +378,24 @@ async fn pairing_survives_restart() {
     assert_eq!(a2.paired()[0].name, "B");
     let dev = a2.devices().borrow().get(&b_id).cloned().unwrap();
     assert!(dev.paired);
+}
+
+/// Regression: sending to a paired device that is switched off used to hang
+/// forever. It must fail quickly with a helpful message.
+#[tokio::test]
+async fn offline_device_fails_fast() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    b.node.shutdown().await;
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("x.txt"), b"x");
+    let start = std::time::Instant::now();
+    let err =
+        tokio::time::timeout(Duration::from_secs(30), a.node.send_paths(b.node.id(), &[src.path().join("x.txt")]))
+            .await
+            .expect("must not hang")
+            .unwrap_err();
+    assert!(format!("{err:#}").contains("couldn't reach"), "{err:#}");
+    assert!(start.elapsed() < Duration::from_secs(15), "took {:?}", start.elapsed());
 }

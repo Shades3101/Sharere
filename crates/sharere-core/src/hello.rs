@@ -32,11 +32,7 @@ impl Hello {
     }
 
     fn sanitized(self) -> Self {
-        Self {
-            name: clean_name(&self.name),
-            os: clean_name(&self.os),
-            version: clean_name(&self.version),
-        }
+        Self { name: clean_name(&self.name), os: clean_name(&self.os), version: clean_name(&self.version) }
     }
 }
 
@@ -54,7 +50,7 @@ pub fn clean_name(s: &str) -> String {
 /// Ask `id` who it is.
 pub async fn query(endpoint: &Endpoint, addr: EndpointAddr, my_name: &str) -> Result<Hello> {
     let id = addr.id;
-    let conn = endpoint.connect(addr, ALPN).await?;
+    let conn = wire::connect(endpoint, addr, ALPN).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
     wire::write_frame(&mut send, &Hello::local(my_name)).await?;
     send.finish()?;

@@ -30,18 +30,52 @@ pub struct TransferInfo {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     /// An incoming offer is waiting for [`crate::Node::respond`].
-    Incoming { transfer: TransferInfo },
-    Started { transfer: TransferInfo },
-    Progress { id: String, done: u64, total: u64 },
-    Completed { id: String, saved_to: Vec<PathBuf> },
-    TextReceived { id: String, from: EndpointId, from_name: String, text: String },
-    Declined { id: String, reason: String },
-    Cancelled { id: String },
-    Failed { id: String, error: String },
+    Incoming {
+        transfer: TransferInfo,
+    },
+    Started {
+        transfer: TransferInfo,
+    },
+    Progress {
+        id: String,
+        done: u64,
+        total: u64,
+    },
+    Completed {
+        id: String,
+        saved_to: Vec<PathBuf>,
+    },
+    TextReceived {
+        id: String,
+        from: EndpointId,
+        from_name: String,
+        text: String,
+    },
+    Declined {
+        id: String,
+        reason: String,
+    },
+    Cancelled {
+        id: String,
+    },
+    Failed {
+        id: String,
+        error: String,
+    },
     /// Show this code and ask the user to confirm via
     /// [`crate::Node::confirm_pair`].
-    PairCode { pair_id: String, peer: EndpointId, peer_name: String, code: String },
-    PairFinished { pair_id: String, peer: EndpointId, success: bool, error: Option<String> },
+    PairCode {
+        pair_id: String,
+        peer: EndpointId,
+        peer_name: String,
+        code: String,
+    },
+    PairFinished {
+        pair_id: String,
+        peer: EndpointId,
+        success: bool,
+        error: Option<String>,
+    },
     /// The list of paired devices changed.
     PairedChanged,
 }

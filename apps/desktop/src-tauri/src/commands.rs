@@ -69,7 +69,12 @@ pub async fn forget(state: State<'_, AppState>, id: String) -> R<bool> {
 /// Sends files/folders; resolves when the transfer ends. Passing the id of
 /// an earlier failed attempt resumes it.
 #[tauri::command]
-pub async fn send_paths(state: State<'_, AppState>, id: String, paths: Vec<String>, resume: Option<String>) -> R<String> {
+pub async fn send_paths(
+    state: State<'_, AppState>,
+    id: String,
+    paths: Vec<String>,
+    resume: Option<String>,
+) -> R<String> {
     let node = state.node().await?;
     let to = device_id(&id)?;
     let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
@@ -112,10 +117,7 @@ pub async fn send_clipboard(app: AppHandle, state: State<'_, AppState>, id: Stri
         return Err("The clipboard has no text to send.".into());
     }
     let node = state.node().await?;
-    node.send_text(device_id(&id)?, text)
-        .await
-        .map(|id| sharere_core::proto::hex(&id))
-        .map_err(|e| format!("{e:#}"))
+    node.send_text(device_id(&id)?, text).await.map(|id| sharere_core::proto::hex(&id)).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -142,9 +144,11 @@ pub async fn open_downloads(app: AppHandle, state: State<'_, AppState>) -> R<()>
 
 #[tauri::command]
 pub async fn choose_folder(app: AppHandle) -> R<Option<String>> {
-    let picked = tokio::task::spawn_blocking(move || app.dialog().file().set_title("Save received files to").blocking_pick_folder())
-        .await
-        .map_err(err)?;
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog().file().set_title("Save received files to").blocking_pick_folder()
+    })
+    .await
+    .map_err(err)?;
     Ok(picked.and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned()))
 }
 

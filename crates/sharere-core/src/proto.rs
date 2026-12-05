@@ -71,8 +71,12 @@ pub struct Offer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
     /// One offset per entry: bytes the receiver already has (0 for dirs).
-    Accept { offsets: Vec<u64> },
-    Decline { reason: String },
+    Accept {
+        offsets: Vec<u64>,
+    },
+    Decline {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -17,9 +17,8 @@ const MAX_DEPTH: usize = 64;
 const MAX_PATH: usize = 4096;
 
 const WINDOWS_RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-    "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    "CONIN$", "CONOUT$",
+    "CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "CONIN$", "CONOUT$",
 ];
 
 /// Characters forbidden in file names on at least one supported OS.
@@ -128,7 +127,8 @@ mod tests {
 
     #[test]
     fn accepts_normal_paths() {
-        for p in ["a.txt", "Photos/2026/img.jpg", "résumé.pdf", "日本語/ファイル.txt", ".hidden", "a b/c d.txt"] {
+        for p in ["a.txt", "Photos/2026/img.jpg", "résumé.pdf", "日本語/ファイル.txt", ".hidden", "a b/c d.txt"]
+        {
             assert!(safe_relative(p).is_ok(), "{p}");
         }
     }
@@ -136,10 +136,35 @@ mod tests {
     #[test]
     fn rejects_escapes_and_bad_names() {
         for p in [
-            "", "/etc/passwd", "../x", "a/../../x", "a/./b", "./a", "a//b", "a/", "C:/x", "C:x",
-            "a\\..\\b", "\\\\server\\share", "con", "CON.txt", "a/nul", "aux.tar.gz", "COM1", "lpt9.log",
-            "trailing.", "trailing ", "a\0b", "new\nline", "a:b", "what?", "star*", "pipe|",
-            "<x>", "quote\"", "COM¹",
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../../x",
+            "a/./b",
+            "./a",
+            "a//b",
+            "a/",
+            "C:/x",
+            "C:x",
+            "a\\..\\b",
+            "\\\\server\\share",
+            "con",
+            "CON.txt",
+            "a/nul",
+            "aux.tar.gz",
+            "COM1",
+            "lpt9.log",
+            "trailing.",
+            "trailing ",
+            "a\0b",
+            "new\nline",
+            "a:b",
+            "what?",
+            "star*",
+            "pipe|",
+            "<x>",
+            "quote\"",
+            "COM¹",
         ] {
             assert!(safe_relative(p).is_err(), "should reject {p:?}");
         }

@@ -30,8 +30,8 @@ use crate::{
     hello::clean_name,
     node::AcceptMode,
     proto::{
-        close, hex, Done, Entry, EntryKind, FileHeader, Offer, Outcome, Reply, TransferId, ALPN,
-        DATA_STREAMS, MAX_ENTRIES, MAX_TEXT,
+        close, hex, Done, Entry, EntryKind, FileHeader, Offer, Outcome, Reply, TransferId, ALPN, DATA_STREAMS,
+        MAX_ENTRIES, MAX_TEXT,
     },
     sanitize,
     shared::Shared,
@@ -108,10 +108,7 @@ pub fn collect(paths: &[PathBuf]) -> Result<Selection> {
         } else if meta.is_dir() {
             sel.entries.push(entry(name.clone(), &meta));
             sel.sources.push(None);
-            let walker = walkdir::WalkDir::new(&canonical)
-                .min_depth(1)
-                .follow_links(false)
-                .sort_by_file_name();
+            let walker = walkdir::WalkDir::new(&canonical).min_depth(1).follow_links(false).sort_by_file_name();
             for item in walker {
                 let item = item.with_context(|| format!("reading folder {}", p.display()))?;
                 let ft = item.file_type();
@@ -146,11 +143,7 @@ pub fn collect(paths: &[PathBuf]) -> Result<Selection> {
 }
 
 fn entry(path: String, meta: &std::fs::Metadata) -> Entry {
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64);
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
     #[cfg(unix)]
     let executable = {
         use std::os::unix::fs::PermissionsExt;
@@ -248,7 +241,7 @@ pub async fn send(
     let mut attempt = 0;
     let result = loop {
         attempt += 1;
-        let r = send_once(endpoint, shared, &addr, &offer, &sources, &progress).await;
+        let r = send_once(endpoint, shared, &addr, &offer, &sources, &progress, attempt).await;
         match r {
             Ok(()) => break Ok(()),
             Err(_) if shared.was_cancelled(&id) => break Err(TransferError::Cancelled.into()),
@@ -282,9 +275,16 @@ async fn send_once(
     offer: &Offer,
     sources: &Arc<Vec<Option<PathBuf>>>,
     progress: &Arc<AtomicU64>,
+    attempt: u32,
 ) -> Result<()> {
     let id = offer.transfer_id;
-    let conn = endpoint.connect(addr.clone(), ALPN).await?;
+    let conn = match wire::connect(endpoint, addr.clone(), ALPN).await {
+        Ok(c) => c,
+        // Unreachable on the first try: the device is off or elsewhere —
+        // say so right away rather than retrying.
+        Err(_) if attempt == 1 => return Err(failed(wire::UNREACHABLE)),
+        Err(e) => return Err(e),
+    };
     if conn.remote_id() != addr.id {
         bail!("connected to the wrong device");
     }
@@ -372,9 +372,8 @@ async fn send_worker(
         let offset = offsets[i];
         let len = size - offset;
         let path = sources[i].as_ref().expect("files always have a source");
-        let mut f = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| failed(format!("can't read {}: {e}", path.display())))?;
+        let mut f =
+            tokio::fs::File::open(path).await.map_err(|e| failed(format!("can't read {}: {e}", path.display())))?;
         let mut hasher = blake3::Hasher::new();
         let changed = || failed(format!("{} changed while it was being sent", path.display()));
         // Hash the part the receiver already has.
@@ -549,19 +548,13 @@ async fn receive_accepted(
     let has_files = !offer.entries.is_empty();
 
     let offsets = if has_files {
-        tokio::fs::create_dir_all(&root)
-            .await
-            .with_context(|| format!("creating {}", root.display()))?;
+        tokio::fs::create_dir_all(&root).await.with_context(|| format!("creating {}", root.display()))?;
         let pdir = partial_dir(&root, &peer, &id);
         let offsets = prepare_partial(&pdir, &offer.entries).await?;
         let needed: u64 = offer.entries.iter().zip(&offsets).map(|(e, o)| e.size() - o).sum();
         let avail = fs4::available_space(&root).unwrap_or(u64::MAX);
         if needed.saturating_add(DISK_MARGIN) > avail {
-            let msg = format!(
-                "not enough disk space (needs {} MB, {} MB free)",
-                needed / 1_000_000,
-                avail / 1_000_000
-            );
+            let msg = format!("not enough disk space (needs {} MB, {} MB free)", needed / 1_000_000, avail / 1_000_000);
             decline(&mut ctl_s, &msg).await;
             return Err(failed(msg));
         }
@@ -658,10 +651,8 @@ pub fn partial_dir(root: &Path, peer: &EndpointId, id: &TransferId) -> PathBuf {
 /// partial files, continue from their sizes; otherwise start fresh.
 async fn prepare_partial(pdir: &Path, entries: &[Entry]) -> Result<Vec<u64>> {
     let manifest = pdir.join("manifest");
-    let previous: Option<Vec<Entry>> = tokio::fs::read(&manifest)
-        .await
-        .ok()
-        .and_then(|b| postcard::from_bytes(&b).ok());
+    let previous: Option<Vec<Entry>> =
+        tokio::fs::read(&manifest).await.ok().and_then(|b| postcard::from_bytes(&b).ok());
     if previous.as_deref() == Some(entries) {
         let mut offsets = Vec::with_capacity(entries.len());
         for (i, e) in entries.iter().enumerate() {

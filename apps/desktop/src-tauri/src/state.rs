@@ -27,11 +27,7 @@ impl AppState {
     }
 
     pub async fn node(&self) -> Result<Node, String> {
-        self.node
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| "Sharere is still starting — try again in a moment.".to_string())
+        self.node.read().await.clone().ok_or_else(|| "Sharere is still starting — try again in a moment.".to_string())
     }
 
     pub fn settings(&self) -> Settings {
@@ -99,7 +95,11 @@ async fn forward_events(app: AppHandle, node: Node) {
             }
             Event::Incoming { transfer } => {
                 show_window(&app);
-                notify(&app, "Incoming files", &format!("{} wants to send you {}", transfer.peer_name, describe(transfer)));
+                notify(
+                    &app,
+                    "Incoming files",
+                    &format!("{} wants to send you {}", transfer.peer_name, describe(transfer)),
+                );
             }
             Event::PairCode { peer_name, .. } => {
                 show_window(&app);

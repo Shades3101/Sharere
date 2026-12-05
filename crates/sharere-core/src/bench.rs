@@ -38,7 +38,7 @@ impl BenchResult {
 
 pub async fn run(endpoint: &Endpoint, addr: EndpointAddr, total: u64, streams: usize) -> Result<BenchResult> {
     let streams = streams.max(1);
-    let conn = endpoint.connect(addr, ALPN).await?;
+    let conn = crate::wire::connect(endpoint, addr, ALPN).await?;
     let per_stream = total / streams as u64;
     let start = Instant::now();
     let mut tasks = Vec::new();
@@ -69,10 +69,7 @@ pub async fn run(endpoint: &Endpoint, addr: EndpointAddr, total: u64, streams: u
         bytes += t.await??;
     }
     let elapsed = start.elapsed();
-    let direct = conn
-        .paths()
-        .iter()
-        .any(|p| p.is_selected() && p.is_ip());
+    let direct = conn.paths().iter().any(|p| p.is_selected() && p.is_ip());
     conn.close(0u32.into(), b"done");
     Ok(BenchResult { bytes, elapsed, streams, direct })
 }

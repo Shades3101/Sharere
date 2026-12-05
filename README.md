@@ -1,0 +1,126 @@
+# Sharere
+
+AirDrop-style file sharing between your own laptops: Windows, macOS and Linux.
+Open Sharere on two laptops on the same Wi-Fi, pair them once, then drag files
+onto the other laptop to send them. Transfers go directly between the laptops
+at full network speed and are end-to-end encrypted. Nothing passes through the
+internet.
+
+> **Phase 1: same network only.** Sending between laptops in different places
+> (over the internet) is planned for Phase 2.
+
+## Using it
+
+1. **Install Sharere on each laptop** (see *Installers* below) and open it.
+   It lives in the menu bar (macOS) or system tray (Windows/Linux). Closing the
+   window keeps it running.
+2. **Pair once.** The other laptop appears under **Nearby**. Click **Pair**.
+   Both screens show the same 6-digit code. Check that it matches and click
+   **Codes match** on both.
+3. **Send.** Drag files or folders onto a device, or click the device and
+   choose *Send files…*, *Send a folder…* or *Send clipboard text*. The tray
+   menu also has **Send files to ▸**.
+
+Received files go to `Downloads/Sharere`. You can change this in Settings.
+Received text is copied straight to your clipboard.
+
+### Settings
+
+- **This device's name**: what your other laptops see.
+- **Ask before receiving files**: off by default, because only *your paired*
+  devices can send to you.
+- **Visible to my devices on this network**: turn this off on public Wi-Fi.
+- **Open Sharere when I log in**.
+
+### If a laptop doesn't show up
+
+- Both laptops must have Sharere open and be on the **same Wi-Fi**. Guest and
+  public networks often stop devices from seeing each other.
+- **macOS:** allow Sharere in *System Settings › Privacy & Security › Local Network*.
+- **Windows:** allow Sharere on *Private networks* when asked, and set your
+  Wi-Fi to *Private*. The installer adds this firewall rule when it has
+  administrator rights.
+- Once two laptops are paired, Sharere remembers where it last saw the other
+  one and tries that address directly. Paired devices can still be found on
+  networks that block discovery.
+
+## How it works
+
+| Piece | What it does |
+|---|---|
+| `crates/sharere-core` | All the logic, without any UI. It runs one [iroh](https://iroh.computer) QUIC endpoint per device with relays disabled, and finds other devices with mDNS (`_sharere._udp.local`). |
+| `crates/sharere-cli` | The `sharere` command-line tool: `listen`, `pair`, `send`, `devices`, `forget`, `bench`. |
+| `apps/desktop` | The Tauri 2 desktop app. The window is only for display. File data never goes through it. |
+
+- **Identity:** each laptop generates an ed25519 key on first run. Its public
+  key is the device ID, and the key authenticates every connection (TLS 1.3).
+- **Pairing** (`sharere/pair/1`): the devices exchange random numbers using
+  commit/reveal, so no one can rig the result. Both sides then show
+  `blake3(ids ‖ nonces) mod 10⁶`, and a device is saved only if both users
+  confirm. Devices that aren't paired are disconnected before any file
+  protocol message is read.
+- **Transfer** (`sharere/send/1`):
+  1. The sender sends an Offer.
+  2. The receiver replies Accept, with resume offsets.
+  3. The files travel over 4 parallel QUIC streams.
+  4. Both sides hash every file with blake3.
+  5. Files are written to `.partial/`, checked, and then moved into place. A
+     name that already exists gets ` (1)` added.
+  6. Interrupted transfers resume automatically.
+- **Safety checks** on every received path:
+  - paths that could leave the download folder (absolute paths, `..`, drive
+    letters) are rejected;
+  - names invalid on any OS (`CON`, `a:b`, a trailing dot) are rejected;
+  - names that differ only in case are rejected;
+  - control messages have a size limit;
+  - there must be enough free disk space before a transfer is accepted.
+
+Measured on one Mac with both ends on the same machine, so they share the
+same CPU: about **95 MB/s** for a 1 GB file including disk writes and
+verification. That is faster than typical Wi-Fi.
+
+## Building from source
+
+Prerequisites: [Rust](https://rustup.rs) (stable) and the Tauri CLI
+(`cargo install tauri-cli --version "^2.13" --locked`). On Linux you also need
+the WebKitGTK development packages:
+
+```sh
+sudo apt-get install libwebkit2gtk-4.1-dev libxdo-dev libssl-dev librsvg2-dev
+```
+
+```sh
+cargo test --workspace                 # unit + end-to-end tests
+cargo run -p sharere-desktop           # run the desktop app
+cargo run -p sharere-cli -- listen     # or use the command line
+
+cd apps/desktop/src-tauri
+CI=true cargo tauri build              # installers for the current OS
+```
+
+### Installers
+
+| OS | Output | Notes |
+|---|---|---|
+| macOS | `target/release/bundle/dmg/Sharere_*.dmg` | Unsigned. The first time, right-click the app and choose **Open**. Signing needs an Apple Developer account. |
+| Windows | `target/release/bundle/nsis/Sharere_*-setup.exe` | Adds a Windows Firewall rule for private networks. |
+| Linux | `.deb` and `.AppImage` in `target/release/bundle/` | For the tray icon on GNOME, install the *AppIndicator* extension. |
+
+You can only build each installer on its own OS. The **Build installers**
+GitHub Actions workflow (`.github/workflows/release.yml`) builds all of them:
+run it from the Actions tab or push a tag such as `v0.1.0`.
+
+### Trying it with the command line
+
+```sh
+# laptop A
+sharere listen
+# laptop B
+sharere devices            # find laptop A
+sharere pair "Laptop A"    # confirm the code on both
+sharere send "Laptop A" ~/Movies/video.mp4 ~/Documents/Project
+sharere bench "Laptop A"   # raw network speed
+```
+
+To run two copies on one machine for testing, give each its own
+`--data-dir`.

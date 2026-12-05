@@ -166,9 +166,8 @@ impl Node {
             .portmapper_config(PortmapperConfig::Disabled)
             .transport_config(transport);
         if config.port != 0 {
-            builder = builder
-                .bind_addr(SocketAddr::from(([0, 0, 0, 0], config.port)))
-                .context("invalid bind address")?;
+            builder =
+                builder.bind_addr(SocketAddr::from(([0, 0, 0, 0], config.port))).context("invalid bind address")?;
         }
         let endpoint = builder.bind().await.context("binding network endpoint")?;
 
@@ -325,7 +324,12 @@ impl Node {
         self.send_selection(to, empty, Some(text)).await
     }
 
-    pub async fn send_selection(&self, to: EndpointId, selection: Selection, text: Option<String>) -> Result<TransferId> {
+    pub async fn send_selection(
+        &self,
+        to: EndpointId,
+        selection: Selection,
+        text: Option<String>,
+    ) -> Result<TransferId> {
         self.send_selection_with_id(to, selection, text, None).await
     }
 
@@ -358,8 +362,13 @@ impl Node {
         for t in self.inner.tasks.lock().unwrap().drain(..) {
             t.abort();
         }
-        if let Err(e) = self.inner.router.shutdown().await {
-            warn!("shutdown: {e:#}");
+        // A graceful close waits for every connection to finish closing; an
+        // abandoned attempt to reach an offline device can stall that for
+        // minutes, so don't wait longer than a few seconds.
+        match tokio::time::timeout(Duration::from_secs(3), self.inner.router.shutdown()).await {
+            Ok(Err(e)) => warn!("shutdown: {e:#}"),
+            Err(_) => debug!("shutdown timed out; closing anyway"),
+            Ok(Ok(())) => {}
         }
     }
 
@@ -371,7 +380,8 @@ impl Node {
             return false;
         }
         let addr = if addrs.is_empty() { EndpointAddr::from(id) } else { ip_addr(id, &addrs) };
-        let res = tokio::time::timeout(HELLO_TIMEOUT, hello::query(self.endpoint(), addr, &self.config().device_name)).await;
+        let res =
+            tokio::time::timeout(HELLO_TIMEOUT, hello::query(self.endpoint(), addr, &self.config().device_name)).await;
         self.inner.hello_inflight.lock().unwrap().remove(&id);
         match res {
             Ok(Ok(h)) => {
@@ -528,9 +538,7 @@ impl<H: ProtocolHandler> ProtocolHandler for PairedOnly<H> {
         if !self.store.is_paired(&conn.remote_id()) {
             debug!(peer = %conn.remote_id(), "rejected: not paired");
             conn.close(close::NOT_PAIRED.into(), b"not paired");
-            return Err(AcceptError::NotAllowed {
-                meta: Default::default(),
-            });
+            return Err(AcceptError::NotAllowed { meta: Default::default() });
         }
         self.inner.accept(conn).await
     }
@@ -577,12 +585,8 @@ fn cleanup_stale_partials(download_dir: &std::path::Path) {
     let Ok(dir) = std::fs::read_dir(download_dir.join(transfer::PARTIAL_DIR)) else { return };
     let week = Duration::from_secs(7 * 24 * 3600);
     for e in dir.flatten() {
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > week);
+        let old =
+            e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week);
         if old {
             let _ = std::fs::remove_dir_all(e.path());
         }

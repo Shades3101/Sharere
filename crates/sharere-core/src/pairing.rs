@@ -92,7 +92,8 @@ async fn confirm_and_exchange(
     // decision: if they decline first, our prompt is dismissed right away.
     let mut rx = rx;
     let mut theirs_fut = Box::pin(tokio::time::timeout(CONFIRM_TIMEOUT + Duration::from_secs(10), next(recv)));
-    let accepted = |m: &Result<Result<Msg>, tokio::time::error::Elapsed>| matches!(m, Ok(Ok(Msg::Decision { accept: true })));
+    let accepted =
+        |m: &Result<Result<Msg>, tokio::time::error::Elapsed>| matches!(m, Ok(Ok(Msg::Decision { accept: true })));
     let (mine, theirs) = tokio::select! {
         d = tokio::time::timeout(CONFIRM_TIMEOUT, &mut rx) => {
             let mine = matches!(d, Ok(Ok(true)));
@@ -129,9 +130,14 @@ async fn confirm_and_exchange(
 
 /// Starts pairing with `addr` (initiator side). Resolves when both users
 /// confirmed, or fails.
-pub async fn pair(endpoint: &Endpoint, shared: &Arc<Shared>, store: &Store, addr: EndpointAddr) -> Result<PairedDevice> {
+pub async fn pair(
+    endpoint: &Endpoint,
+    shared: &Arc<Shared>,
+    store: &Store,
+    addr: EndpointAddr,
+) -> Result<PairedDevice> {
     let peer = addr.id;
-    let conn = endpoint.connect(addr, ALPN).await.context("couldn't reach the device")?;
+    let conn = wire::connect(endpoint, addr, ALPN).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
     let nonce_i: [u8; 32] = rand::random();
     let me = &shared.config.device_name;
@@ -193,7 +199,8 @@ async fn respond(shared: &Arc<Shared>, store: &Store, my_id: EndpointId, conn: &
     let (name, os) = (clean_name(&name), clean_name(&os));
     let nonce_r: [u8; 32] = rand::random();
     let me = &shared.config.device_name;
-    wire::write_frame(&mut send, &Msg::Nonce { name: me.clone(), os: std::env::consts::OS.into(), nonce: nonce_r }).await?;
+    wire::write_frame(&mut send, &Msg::Nonce { name: me.clone(), os: std::env::consts::OS.into(), nonce: nonce_r })
+        .await?;
     let Msg::Reveal { nonce: nonce_i } = tokio::time::timeout(Duration::from_secs(10), next(&mut recv)).await?? else {
         bail!("unexpected pairing message");
     };

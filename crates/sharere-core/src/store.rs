@@ -115,7 +115,8 @@ impl Store {
         }
         list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&list)?).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&list)?)
+            .with_context(|| format!("writing {}", tmp.display()))?;
         std::fs::rename(&tmp, &self.path).with_context(|| format!("saving {}", self.path.display()))?;
         self.tx.send_replace(list);
         Ok(())

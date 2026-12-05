@@ -15,11 +15,7 @@ const HIDDEN_ARG: &str = "--hidden";
 
 /// File paths given on the command line ("Send with Sharere").
 fn path_args(args: &[String]) -> Vec<String> {
-    args.iter()
-        .skip(1)
-        .filter(|a| !a.starts_with("--") && std::path::Path::new(a).exists())
-        .cloned()
-        .collect()
+    args.iter().skip(1).filter(|a| !a.starts_with("--") && std::path::Path::new(a).exists()).cloned().collect()
 }
 
 fn main() {
@@ -30,9 +26,7 @@ fn main() {
         )
         .init();
 
-    let data_dir = std::env::var_os("SHARERE_DATA_DIR")
-        .map(Into::into)
-        .unwrap_or_else(sharere_core::default_data_dir);
+    let data_dir = std::env::var_os("SHARERE_DATA_DIR").map(Into::into).unwrap_or_else(sharere_core::default_data_dir);
 
     tauri::Builder::default()
         // Must be first: a second launch hands its arguments to the running app.
@@ -44,7 +38,12 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_autostart::Builder::new().args([HIDDEN_ARG]).macos_launcher(MacosLauncher::LaunchAgent).build())
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .args([HIDDEN_ARG])
+                .macos_launcher(MacosLauncher::LaunchAgent)
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())

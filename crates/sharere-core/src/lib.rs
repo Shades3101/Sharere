@@ -9,14 +9,14 @@ pub mod node;
 pub mod pairing;
 pub mod proto;
 pub mod sanitize;
-mod shared;
 pub mod settings;
+mod shared;
 pub mod store;
 pub mod transfer;
 pub mod wire;
 
-pub use iroh::EndpointId;
 pub use events::{Direction, Event, TransferInfo};
+pub use iroh::EndpointId;
 pub use node::{
     default_data_dir, default_device_name, default_download_dir, AcceptMode, Device, DeviceMap, Node, NodeConfig,
 };

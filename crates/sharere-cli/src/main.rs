@@ -218,7 +218,18 @@ async fn send(node: &Node, target: &str, paths: Vec<PathBuf>, text: Option<Strin
             for s in &sel.skipped {
                 println!("Skipping {} (links and special files aren't sent)", s.display());
             }
-            println!("Sending {} to {}... (waiting for them to accept)", describe(&paths.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect::<Vec<_>>(), sel.file_count()), short(&id));
+            println!(
+                "Sending {} to {}... (waiting for them to accept)",
+                describe(
+                    &paths
+                        .iter()
+                        .filter_map(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>(),
+                    sel.file_count()
+                ),
+                short(&id)
+            );
             node.send_selection(id, sel, None).await
         }
     };
@@ -244,7 +255,11 @@ fn size(b: u64) -> String {
         v /= 1000.0;
         i += 1;
     }
-    if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
+    if i == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
 }
 
 async fn devices(node: &Node, wait: u64) -> Result<()> {
@@ -315,10 +330,8 @@ async fn resolve(node: &Node, target: &str) -> Result<EndpointId> {
         {
             let map = rx.borrow_and_update();
             let t = target.to_lowercase();
-            let hits: Vec<_> = map
-                .values()
-                .filter(|d| d.id.to_string().starts_with(&t) || d.name.to_lowercase() == t)
-                .collect();
+            let hits: Vec<_> =
+                map.values().filter(|d| d.id.to_string().starts_with(&t) || d.name.to_lowercase() == t).collect();
             match hits.len() {
                 1 => return Ok(hits[0].id),
                 0 => {}
@@ -335,9 +348,8 @@ async fn resolve(node: &Node, target: &str) -> Result<EndpointId> {
 async fn run_bench(node: &Node, target: &str, mb: u64, streams: usize) -> Result<()> {
     let id = resolve(node, target).await?;
     println!("Sending {mb} MB to {} over {streams} stream(s)...", short(&id));
-    let r = bench::run(node.endpoint(), node.addr_for(id), mb * 1_000_000, streams)
-        .await
-        .context("benchmark failed")?;
+    let r =
+        bench::run(node.endpoint(), node.addr_for(id), mb * 1_000_000, streams).await.context("benchmark failed")?;
     println!(
         "{:.1} MB/s ({:.0} Mbit/s) — {} MB in {:.2}s, {} streams, path: {}",
         r.mbyte_per_s(),

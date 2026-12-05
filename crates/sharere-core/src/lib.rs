@@ -2,10 +2,19 @@
 //! UI-agnostic — used by both the CLI and the Tauri desktop app.
 
 pub mod bench;
+pub mod events;
 pub mod hello;
 pub mod identity;
 pub mod node;
+pub mod proto;
+pub mod sanitize;
+mod shared;
+pub mod transfer;
 pub mod wire;
 
 pub use iroh::EndpointId;
-pub use node::{default_data_dir, default_device_name, Device, DeviceMap, Node, NodeConfig};
+pub use events::{Direction, Event, TransferInfo};
+pub use node::{
+    default_data_dir, default_device_name, default_download_dir, AcceptMode, Device, DeviceMap, Node, NodeConfig,
+};
+pub use transfer::TransferError;

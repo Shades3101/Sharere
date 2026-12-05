@@ -1,0 +1,41 @@
+//! Events the node emits for the UI (CLI or desktop app).
+
+use std::path::PathBuf;
+
+use iroh::EndpointId;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Send,
+    Receive,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferInfo {
+    /// Hex transfer id.
+    pub id: String,
+    pub direction: Direction,
+    pub peer: EndpointId,
+    pub peer_name: String,
+    pub files: u64,
+    pub total_bytes: u64,
+    /// Top-level item names (first few), for display.
+    pub names: Vec<String>,
+    pub has_text: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// An incoming offer is waiting for [`crate::Node::respond`].
+    Incoming { transfer: TransferInfo },
+    Started { transfer: TransferInfo },
+    Progress { id: String, done: u64, total: u64 },
+    Completed { id: String, saved_to: Vec<PathBuf> },
+    TextReceived { id: String, from: EndpointId, from_name: String, text: String },
+    Declined { id: String, reason: String },
+    Cancelled { id: String },
+    Failed { id: String, error: String },
+}

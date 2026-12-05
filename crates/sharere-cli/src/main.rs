@@ -2,7 +2,8 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use sharere_core::{bench, default_data_dir, EndpointId, Node, NodeConfig};
+use sharere_core::{bench, default_data_dir, AcceptMode, Direction, EndpointId, Event, Node, NodeConfig};
+use tokio::io::AsyncBufReadExt;
 
 #[derive(Parser)]
 #[command(name = "sharere", version, about = "AirDrop-style file sharing between your laptops")]
@@ -22,8 +23,25 @@ struct Cli {
 enum Cmd {
     /// Print this device's ID.
     Id,
-    /// Run and stay visible to other devices (Ctrl-C to stop).
-    Listen,
+    /// Run, stay visible to other devices and receive files (Ctrl-C to stop).
+    Listen {
+        /// Accept every incoming transfer without asking.
+        #[arg(long)]
+        yes: bool,
+        /// Where to save received files (default: Downloads/Sharere).
+        #[arg(long)]
+        save_to: Option<PathBuf>,
+    },
+    /// Send files or folders (or --text) to a device.
+    Send {
+        /// Device ID, or a unique prefix / device name.
+        target: String,
+        /// Files and folders to send.
+        paths: Vec<PathBuf>,
+        /// Send this text instead of files.
+        #[arg(long)]
+        text: Option<String>,
+    },
     /// List Sharere devices on this network.
     Devices {
         /// Seconds to scan.
@@ -64,10 +82,19 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Cmd::Listen { yes, save_to } = &cli.cmd {
+        if *yes {
+            config.accept_mode = AcceptMode::AcceptAll;
+        }
+        if let Some(dir) = save_to {
+            config.download_dir = dir.clone();
+        }
+    }
     let node = Node::start(config).await?;
     let res = match cli.cmd {
         Cmd::Id => unreachable!(),
-        Cmd::Listen => listen(&node).await,
+        Cmd::Listen { .. } => listen(&node).await,
+        Cmd::Send { target, paths, text } => send(&node, &target, paths, text).await,
         Cmd::Devices { wait } => devices(&node, wait).await,
         Cmd::Bench { target, mb, streams } => run_bench(&node, &target, mb, streams).await,
     };
@@ -78,9 +105,13 @@ async fn main() -> Result<()> {
 async fn listen(node: &Node) -> Result<()> {
     println!("Sharere is running as \"{}\"", node.config().device_name);
     println!("Device ID: {}", node.id());
-    println!("Listening on: {:?}", node.local_addrs());
+    println!("Saving files to: {}", node.config().download_dir.display());
     println!("Press Ctrl-C to stop.\n");
     let mut devices = node.devices();
+    let mut events = node.events();
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut asking: Option<String> = None;
+    let mut last_print = std::time::Instant::now();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
@@ -92,8 +123,97 @@ async fn listen(node: &Node) -> Result<()> {
                     println!("  {} ({}) {}", d.name, d.os, short(&d.id));
                 }
             }
+            line = stdin.next_line(), if asking.is_some() => {
+                let id = asking.take().expect("guarded");
+                let yes = matches!(line?.as_deref().map(str::trim), Some("y" | "Y" | "yes"));
+                node.respond(&id, yes);
+                println!("{}", if yes { "Accepted." } else { "Declined." });
+            }
+            ev = events.recv() => {
+                let Ok(ev) = ev else { continue };
+                match ev {
+                    Event::Incoming { transfer: t } => {
+                        println!(
+                            "\n{} wants to send {}{} ({}). Accept? [y/N]",
+                            t.peer_name, describe(&t.names, t.files), if t.has_text { " + text" } else { "" }, size(t.total_bytes)
+                        );
+                        asking = Some(t.id);
+                    }
+                    Event::Started { transfer: t } if t.direction == Direction::Receive => {
+                        println!("Receiving {} from {}...", describe(&t.names, t.files), t.peer_name);
+                    }
+                    Event::Progress { done, total, .. } if last_print.elapsed().as_millis() > 1000 => {
+                        last_print = std::time::Instant::now();
+                        println!("  {} / {}", size(done), size(total));
+                    }
+                    Event::Completed { saved_to, .. } if !saved_to.is_empty() => {
+                        println!("Received:");
+                        for p in saved_to {
+                            println!("  {}", p.display());
+                        }
+                    }
+                    Event::TextReceived { from_name, text, .. } => println!("Text from {from_name}:\n{text}"),
+                    Event::Failed { error, .. } => println!("Transfer failed: {error}"),
+                    Event::Cancelled { .. } => println!("Transfer cancelled."),
+                    _ => {}
+                }
+            }
         }
     }
+}
+
+async fn send(node: &Node, target: &str, paths: Vec<PathBuf>, text: Option<String>) -> Result<()> {
+    let id = resolve(node, target).await?;
+    let mut events = node.events();
+    let printer = tokio::spawn(async move {
+        let mut last = std::time::Instant::now();
+        let start = std::time::Instant::now();
+        while let Ok(ev) = events.recv().await {
+            if let Event::Progress { done, total, .. } = ev {
+                if last.elapsed().as_millis() > 500 || done == total {
+                    last = std::time::Instant::now();
+                    let speed = done as f64 / start.elapsed().as_secs_f64().max(0.001);
+                    println!("  {} / {}  ({}/s)", size(done), size(total), size(speed as u64));
+                }
+            }
+        }
+    });
+    let started = std::time::Instant::now();
+    let result = match text {
+        Some(t) => node.send_text(id, t).await,
+        None if paths.is_empty() => bail!("give at least one file or folder, or --text"),
+        None => {
+            let sel = sharere_core::transfer::collect(&paths)?;
+            for s in &sel.skipped {
+                println!("Skipping {} (links and special files aren't sent)", s.display());
+            }
+            println!("Sending {} to {}... (waiting for them to accept)", describe(&paths.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect::<Vec<_>>(), sel.file_count()), short(&id));
+            node.send_selection(id, sel, None).await
+        }
+    };
+    printer.abort();
+    result?;
+    println!("Done in {:.1}s.", started.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn describe(names: &[String], files: u64) -> String {
+    match (names, files) {
+        ([one], 1) => format!("\"{one}\""),
+        _ if files == 0 => "a message".into(),
+        _ => format!("{files} files ({})", names.join(", ")),
+    }
+}
+
+fn size(b: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1000.0 && i < U.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
 }
 
 async fn devices(node: &Node, wait: u64) -> Result<()> {

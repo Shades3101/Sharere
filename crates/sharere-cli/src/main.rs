@@ -251,6 +251,8 @@ async fn listen(node: &Node) -> Result<()> {
                         if front && shown {
                             shown = false;
                             println!("(The offer was withdrawn.)");
+                        } else if !front {
+                            println!("Transfer cancelled.");
                         }
                     }
                     Event::Started { transfer: t } if t.direction == Direction::Receive => {
@@ -280,33 +282,47 @@ async fn listen(node: &Node) -> Result<()> {
 async fn send(node: &Node, target: &str, paths: Vec<PathBuf>, text: Option<String>) -> Result<()> {
     let id = resolve(node, target).await?;
     let mut events = node.events();
-    let printer = tokio::spawn(async move {
-        let mut last = std::time::Instant::now();
-        let start = std::time::Instant::now();
-        while let Ok(ev) = events.recv().await {
-            if let Event::Progress { done, total, .. } = ev {
-                if last.elapsed().as_millis() > 500 || done == total {
-                    last = std::time::Instant::now();
-                    let speed = done as f64 / start.elapsed().as_secs_f64().max(0.001);
-                    println!("  {} / {}  ({}/s)", size(done), size(total), size(speed as u64));
-                }
-            }
-        }
-    });
     let started = std::time::Instant::now();
-    let result = match text {
-        Some(t) => node.send_text(id, t).await,
+    let selection = match &text {
+        Some(_) => sharere_core::transfer::Selection::empty(),
         None if paths.is_empty() => bail!("give at least one file or folder, or --text"),
         None => {
             let sel = sharere_core::transfer::collect(&paths)?;
             for s in &sel.skipped {
-                println!("Skipping {}: {}", s.path.display(), s.reason);
+                println!("Skipping {}: {}", clean_text(&s.path.display().to_string()), s.reason);
             }
             println!("Sending {} file(s), {} to {}...", sel.file_count(), size(sel.total_bytes()), short(&id));
-            node.send_selection(id, sel, None).await
+            sel
         }
     };
-    printer.abort();
+    let n = node.clone();
+    let mut task = tokio::spawn(async move { n.send_selection(id, selection, text).await });
+    let mut transfer: Option<String> = None;
+    let mut last = std::time::Instant::now();
+    let mut interrupted = false;
+    let result = loop {
+        tokio::select! {
+            r = &mut task => break r?,
+            // Ctrl-C cancels properly, so the other device cleans up too.
+            _ = tokio::signal::ctrl_c(), if !interrupted => {
+                interrupted = true;
+                println!("Cancelling...");
+                match &transfer {
+                    Some(t) => { node.cancel(t); }
+                    None => task.abort(),
+                }
+            }
+            ev = events.recv() => match ev {
+                Ok(Event::Started { transfer: t }) => transfer = Some(t.id),
+                Ok(Event::Progress { done, total, .. }) if last.elapsed().as_millis() > 500 || done == total => {
+                    last = std::time::Instant::now();
+                    let speed = done as f64 / started.elapsed().as_secs_f64().max(0.001);
+                    println!("  {} / {}  ({}/s)", size(done), size(total), size(speed as u64));
+                }
+                _ => {}
+            },
+        }
+    };
     result?;
     println!("Done in {:.1}s.", started.elapsed().as_secs_f64());
     Ok(())
@@ -400,6 +416,7 @@ async fn resolve(node: &Node, target: &str) -> Result<EndpointId> {
 
 async fn run_bench(node: &Node, target: &str, mb: u64, streams: usize) -> Result<()> {
     let id = resolve(node, target).await?;
+    node.wait_until_nearby(id).await;
     println!("Sending {mb} MB to {} over {streams} stream(s)...", short(&id));
     let r =
         bench::run(node.endpoint(), node.addr_for(id), mb * 1_000_000, streams).await.context("benchmark failed")?;
@@ -412,6 +429,9 @@ async fn run_bench(node: &Node, target: &str, mb: u64, streams: usize) -> Result
         r.streams,
         if r.direct { "direct" } else { "unknown" }
     );
+    for p in &r.paths {
+        println!("  path {p}");
+    }
     Ok(())
 }
 

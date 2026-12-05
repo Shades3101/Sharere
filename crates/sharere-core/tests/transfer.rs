@@ -310,6 +310,15 @@ async fn receiver_cancel_is_reported_to_sender() {
         .unwrap_err();
     assert!(matches!(err.downcast_ref::<TransferError>(), Some(TransferError::Cancelled)), "{err:#}");
     assert!(!b.dl.join("huge.bin").exists());
+    // A cancelled transfer leaves no hidden half-received data behind.
+    let partial = b.dl.join(transfer::PARTIAL_DIR);
+    for _ in 0..50 {
+        if !partial.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!partial.exists(), "partial data must be removed after a cancel");
 }
 
 #[tokio::test]
@@ -521,4 +530,129 @@ async fn forgetting_stops_a_running_transfer() {
         .unwrap_err();
     assert!(format!("{err:#}").contains("pair them again"), "{err:#}");
     assert!(!b.dl.join("big.bin").exists());
+}
+
+/// Regression: changing one small file used to throw away the partial data
+/// of every other file when the user pressed "Try again".
+#[tokio::test]
+async fn resume_keeps_unchanged_files_when_selection_changes() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    let src = tempfile::tempdir().unwrap();
+    let big = pattern(4 * 1024 * 1024, 2);
+    write(&src.path().join("Set/big.bin"), &big);
+    write(&src.path().join("Set/notes.txt"), b"v1");
+    let sel1 = transfer::collect(&[src.path().join("Set")]).unwrap();
+    let id: proto::TransferId = [7; 16];
+    let pdir = partial_dir(&b.dl, &a.node.id(), &id);
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(pdir.join("manifest"), postcard::to_allocvec(&sel1.entries).unwrap()).unwrap();
+    let big_idx = sel1.entries.iter().position(|e| e.path == "Set/big.bin").unwrap();
+    let half = big.len() / 2;
+    std::fs::write(pdir.join(format!("{big_idx}.part")), &big[..half]).unwrap();
+
+    // The user edits the small file, then tries again.
+    write(&src.path().join("Set/notes.txt"), b"version two");
+    filetime::set_file_mtime(src.path().join("Set/notes.txt"), filetime::FileTime::from_unix_time(1_700_000_000, 0))
+        .unwrap();
+    let sel2 = transfer::collect(&[src.path().join("Set")]).unwrap();
+    assert_ne!(sel1.entries, sel2.entries);
+
+    let mut ev = a.node.events();
+    a.node.send_selection_with_id(b.node.id(), sel2, None, Some(id)).await.unwrap();
+    assert_eq!(std::fs::read(b.dl.join("Set/big.bin")).unwrap(), big);
+    assert_eq!(std::fs::read(b.dl.join("Set/notes.txt")).unwrap(), b"version two");
+    let mut first = None;
+    while let Ok(e) = ev.try_recv() {
+        if let Event::Progress { done, .. } = e {
+            first.get_or_insert(done);
+        }
+    }
+    assert!(first.unwrap() >= half as u64, "the big file's partial data must be kept");
+}
+
+/// Speaks the wire protocol by hand, as a paired device with odd software
+/// would: an absurd file date must be ignored (it used to be able to crash
+/// the receiver on Windows), and a wrong checksum must be refused.
+#[tokio::test]
+async fn hand_made_transfers_absurd_date_and_bad_checksum() {
+    use sharere_core::proto::{Done, FileHeader, Outcome};
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+
+    for (n, good_hash) in [(1u8, true), (2u8, false)] {
+        let name = format!("hand{n}.bin");
+        let conn = a.node.endpoint().connect(b.node.id(), proto::ALPN).await.unwrap();
+        let (mut s, mut r) = conn.open_bi().await.unwrap();
+        let offer = Offer {
+            transfer_id: [n; 16],
+            sender_name: "A".into(),
+            entries: vec![Entry {
+                path: name.clone(),
+                kind: EntryKind::File { size: 4 },
+                mtime: Some(i64::MAX),
+                executable: false,
+            }],
+            text: None,
+        };
+        wire::write_frame(&mut s, &offer).await.unwrap();
+        let reply: Reply = wire::expect_frame(&mut r).await.unwrap();
+        assert!(matches!(reply, Reply::Accept { ref offsets } if offsets == &[0]), "{reply:?}");
+        let mut u = conn.open_uni().await.unwrap();
+        wire::write_frame(&mut u, &FileHeader { index: 0, offset: 0, len: 4 }).await.unwrap();
+        u.write_all(b"abcd").await.unwrap();
+        let hash = if good_hash { *blake3::hash(b"abcd").as_bytes() } else { [0u8; 32] };
+        u.write_all(&hash).await.unwrap();
+        u.finish().unwrap();
+        wire::write_frame(&mut s, &Done { files: 1 }).await.unwrap();
+        s.finish().unwrap();
+        let outcome: Outcome = tokio::time::timeout(T, wire::expect_frame(&mut r)).await.unwrap().unwrap();
+        if good_hash {
+            assert_eq!(outcome, Outcome::Ok);
+            assert_eq!(std::fs::read(b.dl.join(&name)).unwrap(), b"abcd");
+        } else {
+            assert!(matches!(outcome, Outcome::Failed { ref reason } if reason.contains("corrupted")), "{outcome:?}");
+            assert!(!b.dl.join(&name).exists());
+        }
+        conn.close(0u32.into(), b"");
+    }
+}
+
+/// Regression: a connection that started pairing and then went silent used
+/// to block every later pairing attempt.
+#[tokio::test]
+async fn idle_pairing_connection_does_not_block_pairing() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    let c = peer("C", AcceptMode::Auto).await;
+    link(&c.node, &b.node);
+    let idle = c.node.endpoint().connect(b.node.id(), sharere_core::pairing::ALPN).await.unwrap();
+    let _stream = idle.open_bi().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    pair_up(&a.node, &b.node).await;
+    idle.close(0u32.into(), b"");
+}
+
+/// Regression: when the receiver couldn't even start (say its download
+/// folder is unusable), the sender retried blindly and showed an unrelated
+/// error. It must get the actual reason, once.
+#[tokio::test]
+async fn receiver_problem_is_reported_to_sender() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("blocker"), b"a file where a folder is needed").unwrap();
+    let mut c = NodeConfig::new(dir.path().join("data"));
+    c.device_name = "B".into();
+    c.download_dir = dir.path().join("blocker").join("dl");
+    let b = Node::start(c).await.unwrap();
+    pair_up(&a.node, &b).await;
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("x.txt"), b"x");
+    let start = std::time::Instant::now();
+    let err =
+        tokio::time::timeout(T, a.node.send_paths(b.id(), &[src.path().join("x.txt")])).await.unwrap().unwrap_err();
+    assert!(format!("{err:#}").contains("download folder"), "{err:#}");
+    assert!(start.elapsed() < Duration::from_secs(8), "must not retry: took {:?}", start.elapsed());
 }

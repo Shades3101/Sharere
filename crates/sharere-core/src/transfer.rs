@@ -46,6 +46,15 @@ pub const PARTIAL_DIR: &str = ".partial";
 /// Keep this much disk space free after a transfer.
 const DISK_MARGIN: u64 = 64 * 1024 * 1024;
 const SEND_ATTEMPTS: u32 = 3;
+/// Forcing a file onto the disk ("fsync") costs several milliseconds each
+/// on some systems (macOS especially), whatever the file's size. So before
+/// reporting success we force out every file of at least this size…
+const SYNC_LARGE_FILE: u64 = 8 * 1024 * 1024;
+/// …and every file when the transfer is a handful of items (documents,
+/// photos). A transfer of thousands of small files would crawl if each one
+/// were forced out, so those are left to the OS, which writes them within
+/// seconds anyway.
+const SYNC_SMALL_BATCH: usize = 64;
 /// Headroom kept below the frame limit when checking an offer's size.
 const FRAME_HEADROOM: usize = 64 * 1024;
 
@@ -761,6 +770,8 @@ struct RecvState {
     pdir: PathBuf,
     claimed: Mutex<Vec<bool>>,
     progress: Arc<AtomicU64>,
+    /// Force every file to disk, not only large ones (small transfers).
+    sync_all_files: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -796,6 +807,10 @@ async fn receive_accepted(
         let avail = fs4::available_space(&root).unwrap_or(u64::MAX);
         let reserved = shared.reserved();
         if needed.saturating_add(reserved).saturating_add(DISK_MARGIN) > avail {
+            // Nothing was received yet: don't leave an empty work folder.
+            if offsets.iter().all(|o| *o == 0) {
+                remove_partial(&root, &peer, &id).await;
+            }
             return Err(failed(format!(
                 "not enough disk space (needs {} MB, {} MB free)",
                 needed / 1_000_000,
@@ -820,6 +835,7 @@ async fn receive_accepted(
         offsets,
         claimed: Mutex::new(vec![false; n]),
         progress: progress.clone(),
+        sync_all_files: files_total <= SYNC_SMALL_BATCH,
     });
 
     let mut ctl_r = ctl_r;
@@ -838,6 +854,11 @@ async fn receive_accepted(
             d = async { ctl_task.as_mut().expect("guarded").await }, if ctl_task.is_some() => {
                 ctl_task = None;
                 done = Some(d.context("control task panicked")??);
+            }
+            // The sender says it's finished, nothing is in flight, yet
+            // files are missing: don't wait forever.
+            _ = tokio::time::sleep(Duration::from_secs(30)), if done.is_some() && set.is_empty() => {
+                bail!("the sender finished without sending every file");
             }
         }
     }
@@ -1036,8 +1057,10 @@ async fn recv_stream(state: Arc<RecvState>, mut uni: RecvStream) -> Result<usize
             let _ = tokio::fs::remove_file(&part).await;
             return Err(failed(format!("\"{}\" was corrupted in transit — try again", entry.path)));
         }
-        // On disk before we report success.
-        w.into_inner().sync_all().await?;
+        // On disk before we report success (see SYNC_LARGE_FILE).
+        if size >= SYNC_LARGE_FILE || state.sync_all_files {
+            w.into_inner().sync_all().await?;
+        }
         count += 1;
     }
     Ok(count)
@@ -1073,13 +1096,11 @@ fn finalize(root: &Path, pdir: &Path, entries: &[Entry]) -> Result<Vec<PathBuf>>
         // Joining an empty path would add a trailing separator ("a.txt/").
         Ok(if rest.as_os_str().is_empty() { base } else { base.join(rest) })
     };
-    let mut dirs: HashSet<PathBuf> = HashSet::new();
     for (i, e) in entries.iter().enumerate() {
         let dest = dest_of(e)?;
         match e.kind {
             EntryKind::Dir => {
                 std::fs::create_dir_all(&dest).with_context(|| format!("creating {}", dest.display()))?;
-                dirs.insert(dest);
             }
             EntryKind::File { .. } => {
                 let parent = dest.parent().expect("inside root").to_path_buf();
@@ -1092,12 +1113,12 @@ fn finalize(root: &Path, pdir: &Path, entries: &[Entry]) -> Result<Vec<PathBuf>>
                 std::fs::rename(pdir.join(format!("{i}.part")), &dest)
                     .with_context(|| format!("saving {}", dest.display()))?;
                 apply_metadata(&dest, e);
-                dirs.insert(parent);
             }
         }
     }
-    // Make the new names durable before we report success.
-    sync_dirs(dirs.iter().chain(std::iter::once(&root.to_path_buf())));
+    // Make the new top-level names durable before we report success (a
+    // bounded number of folders: each one costs a disk flush).
+    sync_dirs(tops.iter().take(16).chain(std::iter::once(&root.to_path_buf())));
     // Folder times last (adding files changes them), deepest first.
     for e in entries.iter().rev().filter(|e| e.is_dir()) {
         if let Ok(dest) = dest_of(e) {

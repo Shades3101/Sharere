@@ -25,6 +25,8 @@ pub struct BenchResult {
     pub elapsed: Duration,
     pub streams: usize,
     pub direct: bool,
+    /// The network paths the connection had at the end (for diagnosis).
+    pub paths: Vec<String>,
 }
 
 impl BenchResult {
@@ -70,8 +72,13 @@ pub async fn run(endpoint: &Endpoint, addr: EndpointAddr, total: u64, streams: u
     }
     let elapsed = start.elapsed();
     let direct = conn.paths().iter().any(|p| p.is_selected() && p.is_ip());
+    let paths = conn
+        .paths()
+        .iter()
+        .map(|p| format!("{}{:?} rtt {:?}", if p.is_selected() { "* " } else { "  " }, p.remote_addr(), p.rtt()))
+        .collect();
     conn.close(0u32.into(), b"done");
-    Ok(BenchResult { bytes, elapsed, streams, direct })
+    Ok(BenchResult { bytes, elapsed, streams, direct, paths })
 }
 
 #[derive(Debug, Clone)]

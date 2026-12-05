@@ -390,7 +390,7 @@ impl Node {
 
     /// Right after start-up, give discovery a moment to find `id` before
     /// connecting, so we use its current address.
-    async fn wait_until_nearby(&self, id: EndpointId) {
+    pub async fn wait_until_nearby(&self, id: EndpointId) {
         let mut rx = self.inner.nearby_tx.subscribe();
         let _ = tokio::time::timeout(DISCOVERY_WAIT, rx.wait_for(|m| m.contains_key(&id))).await;
     }
@@ -772,25 +772,27 @@ fn ip_addr(id: EndpointId, addrs: &[SocketAddr]) -> EndpointAddr {
     EndpointAddr::from_parts(id, addrs.iter().copied().map(TransportAddr::Ip))
 }
 
-/// If a peer advertises one of *our own* IPs, it runs on this machine: add
-/// the loopback address too. macOS's Local Network privacy can silently drop
-/// traffic to our own LAN IP, while loopback always works.
-fn with_loopback(mut addrs: Vec<SocketAddr>, local: &[SocketAddr]) -> Vec<SocketAddr> {
+/// If a peer advertises one of *our own* IPs, it runs on this machine (two
+/// copies for testing): talk to it over loopback only. Traffic to our own
+/// Wi-Fi/Ethernet address can be filtered or slowed by the OS (macOS's Local
+/// Network privacy drops it for some apps), while loopback always works.
+fn with_loopback(addrs: Vec<SocketAddr>, local: &[SocketAddr]) -> Vec<SocketAddr> {
     let mine: HashSet<std::net::IpAddr> = local.iter().map(|a| a.ip()).collect();
-    let extra: Vec<SocketAddr> = addrs
-        .iter()
-        .filter(|a| mine.contains(&a.ip()))
-        .map(|a| match a {
+    let mut loopback: Vec<SocketAddr> = Vec::new();
+    for a in addrs.iter().filter(|a| mine.contains(&a.ip()) || a.ip().is_loopback()) {
+        let l = match a {
             SocketAddr::V4(v4) => SocketAddr::from(([127, 0, 0, 1], v4.port())),
             SocketAddr::V6(v6) => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port())),
-        })
-        .collect();
-    for e in extra {
-        if !addrs.contains(&e) {
-            addrs.insert(0, e);
+        };
+        if !loopback.contains(&l) {
+            loopback.push(l);
         }
     }
-    addrs
+    if loopback.is_empty() {
+        addrs
+    } else {
+        loopback
+    }
 }
 
 pub fn parse_id(hex: &str) -> Option<TransferId> {
@@ -811,8 +813,8 @@ mod tests {
     #[test]
     fn loopback_added_only_for_own_ips() {
         let local: Vec<SocketAddr> = vec!["192.168.1.5:1111".parse().unwrap()];
-        let same = with_loopback(vec!["192.168.1.5:2222".parse().unwrap()], &local);
-        assert_eq!(same[0], "127.0.0.1:2222".parse::<SocketAddr>().unwrap());
+        let same = with_loopback(vec!["192.168.1.5:2222".parse().unwrap(), "10.9.9.9:2222".parse().unwrap()], &local);
+        assert_eq!(same, vec!["127.0.0.1:2222".parse::<SocketAddr>().unwrap()]);
         let other = with_loopback(vec!["192.168.1.9:2222".parse().unwrap()], &local);
         assert_eq!(other.len(), 1);
     }

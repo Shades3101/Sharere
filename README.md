@@ -30,7 +30,11 @@ Received text is copied straight to your clipboard.
 - **Ask before receiving files**: off by default, because only *your paired*
   devices can send to you.
 - **Visible to my devices on this network**: turn this off on public Wi-Fi.
+  While it is off, Sharere stays silent towards unknown devices and refuses
+  pairing requests; your already-paired devices still work.
 - **Open Sharere when I log in**.
+
+Settings also has **Quit Sharere** (useful on Linux desktops without a tray).
 
 Only one copy of Sharere can run per computer (the app *or* the `sharere-cli`
 command-line tool); use `--data-dir` to run a separate test identity.
@@ -74,9 +78,24 @@ command-line tool); use `--data-dir` to run a separate test identity.
   - paths that could leave the download folder (absolute paths, `..`, drive
     letters) are rejected;
   - names invalid on any OS (`CON`, `a:b`, a trailing dot) are rejected;
-  - names that differ only in case are rejected;
+  - names that differ only in case (or only in how accents are encoded) are
+    rejected, and a received file never replaces another;
+  - names with invisible or text-direction characters (used to disguise
+    `.exe` as `.pdf`) are rejected;
   - control messages have a size limit;
   - there must be enough free disk space before a transfer is accepted.
+
+### What gets left out, and limits
+
+- Inside a folder you send, Sharere skips links, special files, files it
+  can't read, and names another operating system couldn't store. It tells
+  you what was skipped. The rest is sent.
+- One send can hold up to 500,000 files. Send bigger trees in parts.
+- Large files, and every file of a small transfer, are forced onto the disk
+  before the sender sees "Sent". In transfers of many small files, the
+  operating system writes them out by itself within seconds.
+- If the receiving laptop restarts in the middle of a transfer, the sender
+  resumes where it stopped. Cancelling removes the half-received data.
 
 Measured on one Mac with both ends on the same machine, so they share the
 same CPU: about **95 MB/s** for a 1 GB file including disk writes and

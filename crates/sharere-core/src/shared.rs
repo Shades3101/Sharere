@@ -27,8 +27,9 @@ pub const ASK_TIMEOUT: Duration = Duration::from_secs(120);
 const COMPLETED_TTL: Duration = Duration::from_secs(3600);
 
 type TransferLock = Arc<tokio::sync::Mutex<()>>;
-/// When a transfer finished, and where its files went.
-type Completed = (Instant, Vec<PathBuf>);
+/// When a transfer finished, a digest of what was offered, and where its
+/// files went.
+type Completed = (Instant, [u8; 32], Vec<PathBuf>);
 /// When an offer was accepted, and a digest of exactly what it contained.
 type Accepted = (Instant, [u8; 32]);
 
@@ -91,6 +92,8 @@ struct Pending {
 
 struct Active {
     peer: EndpointId,
+    /// This device is the sender.
+    sending: bool,
     conn: Option<Connection>,
     cancel: Arc<CancelFlag>,
 }
@@ -221,19 +224,25 @@ impl Shared {
 
     /// Remembers that the user accepted this exact offer (`digest`), so an
     /// automatic retry of it doesn't ask again.
+    /// Call it again when an accepted attempt fails: the hour counts from
+    /// the end of the last attempt.
     pub fn mark_accepted(&self, peer: EndpointId, id: TransferId, digest: [u8; 32]) {
+        let running: HashSet<(EndpointId, TransferId)> =
+            self.transfers.lock().unwrap().iter().map(|(id, a)| (a.peer, *id)).collect();
         let mut a = self.accepted.lock().unwrap();
-        a.retain(|_, (at, _)| at.elapsed() < COMPLETED_TTL);
+        a.retain(|k, (at, _)| at.elapsed() < COMPLETED_TTL || running.contains(k));
         a.insert((peer, id), (Instant::now(), digest));
     }
-    /// True if this exact offer was accepted recently. A different offer
-    /// under the same id must be asked about again.
+    /// True if this exact offer was accepted recently, or its transfer is
+    /// still running (however long it has taken). A different offer under
+    /// the same id must be asked about again.
     pub fn was_accepted(&self, peer: EndpointId, id: TransferId, digest: [u8; 32]) -> bool {
+        let running = self.transfers.lock().unwrap().get(&id).is_some_and(|a| a.peer == peer);
         self.accepted
             .lock()
             .unwrap()
             .get(&(peer, id))
-            .is_some_and(|(at, d)| *d == digest && at.elapsed() < COMPLETED_TTL)
+            .is_some_and(|(at, d)| *d == digest && (running || at.elapsed() < COMPLETED_TTL))
     }
     pub fn forget_accepted(&self, peer: EndpointId, id: TransferId) {
         self.accepted.lock().unwrap().remove(&(peer, id));
@@ -243,9 +252,9 @@ impl Shared {
 
     /// Registers a transfer (before connecting) so it can be cancelled at
     /// any point. Returns its cancel flag.
-    pub fn begin(&self, id: TransferId, peer: EndpointId) -> Arc<CancelFlag> {
+    pub fn begin(&self, id: TransferId, peer: EndpointId, sending: bool) -> Arc<CancelFlag> {
         let mut t = self.transfers.lock().unwrap();
-        let entry = t.entry(id).or_insert_with(|| Active { peer, conn: None, cancel: Arc::default() });
+        let entry = t.entry(id).or_insert_with(|| Active { peer, sending, conn: None, cancel: Arc::default() });
         entry.peer = peer;
         entry.cancel.clone()
     }
@@ -309,6 +318,15 @@ impl Shared {
         }
     }
 
+    /// Stops the waiting of every outgoing send (the node is shutting down,
+    /// so they can't succeed). Their connections are not closed here, so
+    /// the receivers keep what they have for a resume.
+    pub fn stop_sends(&self) {
+        for a in self.transfers.lock().unwrap().values().filter(|a| a.sending) {
+            a.cancel.trigger();
+        }
+    }
+
     /// Tracks a connection from a paired device until the guard is dropped.
     /// Call it *before* checking that the device is paired: then a device
     /// forgotten in between is either refused or has its connection closed.
@@ -353,19 +371,21 @@ impl Shared {
 
     // ── completed transfers ──
 
-    pub fn mark_completed(&self, peer: EndpointId, id: TransferId, saved: Vec<PathBuf>) {
+    pub fn mark_completed(&self, peer: EndpointId, id: TransferId, digest: [u8; 32], saved: Vec<PathBuf>) {
         let mut c = self.completed.lock().unwrap();
-        c.retain(|_, (at, _)| at.elapsed() < COMPLETED_TTL);
-        c.insert((peer, id), (Instant::now(), saved));
+        c.retain(|_, (at, _, _)| at.elapsed() < COMPLETED_TTL);
+        c.insert((peer, id), (Instant::now(), digest, saved));
     }
 
-    pub fn completed(&self, peer: EndpointId, id: TransferId) -> Option<Vec<PathBuf>> {
+    /// Where a recent transfer of exactly this offer went, if it finished.
+    /// A changed offer under the same id is a new transfer.
+    pub fn completed(&self, peer: EndpointId, id: TransferId, digest: [u8; 32]) -> Option<Vec<PathBuf>> {
         self.completed
             .lock()
             .unwrap()
             .get(&(peer, id))
-            .filter(|(at, _)| at.elapsed() < COMPLETED_TTL)
-            .map(|(_, s)| s.clone())
+            .filter(|(at, d, _)| *d == digest && at.elapsed() < COMPLETED_TTL)
+            .map(|(_, _, s)| s.clone())
     }
 
     // ── disk space reservations ──
@@ -442,5 +462,40 @@ mod tests {
         assert!(!shared.was_accepted(peer, [7; 16], [2; 32]));
         shared.drop_peer(&peer);
         assert!(!shared.was_accepted(peer, [7; 16], [1; 32]), "forgetting a device clears it");
+    }
+
+    /// Regression (review 3): consent expired an hour after a long transfer
+    /// *started*, so a retry after a drop was asked about again.
+    #[test]
+    fn running_transfer_stays_accepted_past_the_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::new(NodeConfig::new(dir.path().to_path_buf()));
+        let peer = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        // (A machine up for less than two hours can't go back that far.)
+        let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(7200)) else { return };
+        shared.accepted.lock().unwrap().insert((peer, [8; 16]), (long_ago, [1; 32]));
+        assert!(!shared.was_accepted(peer, [8; 16], [1; 32]), "expired when nothing runs");
+        let _flag = shared.begin([8; 16], peer, false);
+        assert!(shared.was_accepted(peer, [8; 16], [1; 32]), "still running: still accepted");
+        shared.mark_accepted(peer, [9; 16], [2; 32]); // pruning must spare it too
+        assert!(shared.was_accepted(peer, [8; 16], [1; 32]));
+        shared.end(&[8; 16]);
+        shared.mark_accepted(peer, [8; 16], [1; 32]); // what a failed attempt does
+        assert!(shared.was_accepted(peer, [8; 16], [1; 32]), "an hour from the end of the attempt");
+    }
+
+    /// Review 3: shutting down stops outgoing sends that are still waiting
+    /// (they hold the node, and with it the network port), but never marks
+    /// a receive as cancelled — that would delete its partial data.
+    #[test]
+    fn stopping_sends_leaves_receives_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::new(NodeConfig::new(dir.path().to_path_buf()));
+        let peer = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let send = shared.begin([1; 16], peer, true);
+        let recv = shared.begin([2; 16], peer, false);
+        shared.stop_sends();
+        assert!(send.is_set());
+        assert!(!recv.is_set());
     }
 }

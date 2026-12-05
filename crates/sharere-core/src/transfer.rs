@@ -362,7 +362,7 @@ pub async fn send(
         has_text: text.is_some(),
     };
     let offer = Offer { transfer_id: id, sender_name: shared.device_name(), entries: selection.entries.clone(), text };
-    let cancel = shared.begin(id, peer);
+    let cancel = shared.begin(id, peer, true);
     shared.emit(Event::Started { transfer: info });
     let progress = Arc::new(AtomicU64::new(0));
     let ticker = spawn_progress(shared.clone(), idhex.clone(), progress.clone(), total);
@@ -668,7 +668,8 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
     };
     // A retry of something we already saved in full (the sender missed our
     // final message): just tell it so.
-    if shared.completed(peer, id).is_some() {
+    let digest = offer_digest(&offer);
+    if shared.completed(peer, id, digest).is_some() {
         let _ = wire::write_frame(&mut ctl_s, &Reply::Completed).await;
         let _ = ctl_s.finish();
         let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
@@ -688,7 +689,6 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
 
     // Retries of an offer the user already accepted don't ask again; a
     // different offer under the same id does.
-    let digest = offer_digest(&offer);
     let ask = shared.accept_mode() == AcceptMode::Ask && !shared.was_accepted(peer, id, digest);
     if ask {
         match shared.ask(id, peer, info.clone(), &conn).await {
@@ -713,13 +713,13 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
     let lock = shared.transfer_lock(peer, id, &conn);
     let _guard = lock.lock().await;
     // The attempt we waited for may have just finished this transfer.
-    if shared.completed(peer, id).is_some() {
+    if shared.completed(peer, id, digest).is_some() {
         let _ = wire::write_frame(&mut ctl_s, &Reply::Completed).await;
         let _ = ctl_s.finish();
         let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
         return Ok(());
     }
-    let cancel = shared.begin(id, peer);
+    let cancel = shared.begin(id, peer, false);
     shared.set_conn(id, &conn);
     let progress = Arc::new(AtomicU64::new(0));
     let ticker = spawn_progress(shared.clone(), idhex.clone(), progress.clone(), total);
@@ -749,7 +749,7 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
     match &res {
         Ok(saved) => {
             shared.forget_accepted(peer, id);
-            shared.mark_completed(peer, id, saved.clone());
+            shared.mark_completed(peer, id, digest, saved.clone());
             shared.emit(Event::Progress { id: idhex.clone(), done: total, total });
             shared.emit(Event::Completed { id: idhex, saved_to: saved.clone() });
         }
@@ -761,6 +761,8 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
             shared.emit(Event::Cancelled { id: idhex });
         }
         Err(e) => {
+            // A retry of this offer stays accepted for an hour from now.
+            shared.mark_accepted(peer, id, digest);
             // Tell the sender what went wrong, so it doesn't retry blindly.
             let reason = format!("{e:#}");
             if accepted {

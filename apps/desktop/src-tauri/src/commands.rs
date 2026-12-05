@@ -237,7 +237,7 @@ pub async fn set_autostart(app: AppHandle, enabled: bool) -> R<()> {
 /// because the command-line tool was using the same data folder).
 #[tauri::command]
 pub async fn retry_start(app: AppHandle) -> R<()> {
-    crate::state::start_node(&app).await.map_err(|e| format!("{e:#}"))
+    crate::state::start_if_stopped(&app).await.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]

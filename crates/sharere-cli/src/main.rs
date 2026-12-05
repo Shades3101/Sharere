@@ -164,6 +164,14 @@ impl Prompt {
 /// away, so it can't answer a prompt that appears later.
 fn stdin_lines(wanted: Arc<AtomicBool>) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel(8);
+    // Started in the background (`listen &`), reading the terminal would
+    // stop the whole process (SIGTTIN). With that signal ignored, the read
+    // fails instead: input counts as closed and prompts simply time out.
+    #[cfg(unix)]
+    // SAFETY: only changes how this process handles SIGTTIN.
+    unsafe {
+        libc::signal(libc::SIGTTIN, libc::SIG_IGN);
+    }
     // A plain thread, not tokio's: a read waiting on the terminal can't be
     // interrupted, and tokio would wait for it (for Enter) before exiting.
     std::thread::spawn(move || {
@@ -189,6 +197,8 @@ async fn listen(node: &Node) -> Result<()> {
     let mut input_open = true;
     // Prompts are answered one at a time, in order.
     let mut queue: VecDeque<Prompt> = VecDeque::new();
+    // Offers the user just declined (their "declined" event needs no note).
+    let mut declined: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut shown = false;
     let mut last_print = std::time::Instant::now();
     loop {
@@ -218,7 +228,10 @@ async fn listen(node: &Node) -> Result<()> {
                 }
                 let yes = matches!(line.trim(), "y" | "Y" | "yes");
                 match queue.pop_front() {
-                    Some(Prompt::Transfer(t)) => { node.respond(&t.id, yes); }
+                    Some(Prompt::Transfer(t)) => {
+                        if !yes { declined.insert(t.id.clone()); }
+                        node.respond(&t.id, yes);
+                    }
                     Some(Prompt::Pair { id, .. }) => { node.confirm_pair(&id, yes); }
                     None => {}
                 }
@@ -253,6 +266,7 @@ async fn listen(node: &Node) -> Result<()> {
                             println!("Pairing didn't complete: {}", clean_text(&error.unwrap_or_default()));
                         }
                     }
+                    Event::Declined { id, .. } if declined.remove(&id) => {}
                     Event::Declined { id, .. } | Event::Cancelled { id } => {
                         let front = matches!(queue.front(), Some(Prompt::Transfer(t)) if t.id == id);
                         queue.retain(|p| !matches!(p, Prompt::Transfer(t) if t.id == id));
@@ -370,31 +384,45 @@ async fn pair(node: &Node, target: &str) -> Result<()> {
     println!("Contacting {}...", short(&id));
     let wanted = Arc::new(AtomicBool::new(false));
     let mut input = stdin_lines(wanted.clone());
+    // The code prompt on screen, if any. It is not awaited inline, so the
+    // other device declining or leaving still ends the command.
+    let mut prompt: Option<String> = None;
     loop {
         tokio::select! {
             r = &mut task => {
+                wanted.store(false, Ordering::SeqCst);
                 let dev = r??;
                 println!("Paired with {}! You can now send files to it.", dev.name);
                 return Ok(());
             }
-            ev = events.recv() => {
+            line = input.recv(), if prompt.is_some() => {
+                let pair_id = prompt.take().expect("guarded");
+                wanted.store(false, Ordering::SeqCst);
+                let yes = matches!(line.as_deref().map(str::trim), Some("y" | "Y" | "yes"));
+                node.confirm_pair(&pair_id, yes);
+                if yes { println!("Waiting for the other device..."); }
+            }
+            ev = events.recv() => match ev {
                 // Only the session we started (a stranger's request could
                 // arrive at the same time).
-                if let Ok(Event::PairCode { pair_id, peer, peer_name, code }) = ev {
-                    if peer != id {
-                        node.confirm_pair(&pair_id, false);
-                        continue;
-                    }
+                Ok(Event::PairCode { pair_id, peer, .. }) if peer != id => {
+                    node.confirm_pair(&pair_id, false);
+                }
+                Ok(Event::PairCode { pair_id, peer_name, code, .. }) => {
                     println!("\nPairing code: {code}");
                     println!("Check that {peer_name} shows the same code, and confirm there too.");
                     println!("Same code? [y/N]");
+                    prompt = Some(pair_id);
                     wanted.store(true, Ordering::SeqCst);
-                    let yes = matches!(input.recv().await.as_deref().map(str::trim), Some("y" | "Y" | "yes"));
-                    wanted.store(false, Ordering::SeqCst);
-                    node.confirm_pair(&pair_id, yes);
-                    if yes { println!("Waiting for the other device..."); }
                 }
-            }
+                // Over before we answered (declined there, timed out, the
+                // other device left): drop the question; the task reports why.
+                Ok(Event::PairFinished { pair_id, .. }) if prompt.as_deref() == Some(pair_id.as_str()) => {
+                    prompt = None;
+                    wanted.store(false, Ordering::SeqCst);
+                }
+                _ => {}
+            },
         }
     }
 }

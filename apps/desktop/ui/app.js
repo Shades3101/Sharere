@@ -735,13 +735,19 @@ function showFatal(msg) {
   $("me-name").textContent = "Not running";
 }
 
+let retrying = false;
 async function retryStart() {
+  if (retrying) return; // a double-click must not start twice
+  retrying = true;
+  for (const b of $("fatal").querySelectorAll("button")) b.disabled = true;
   try {
     await invoke("retry_start");
     $("fatal").hidden = true;
     await loadState();
   } catch (e) {
     showFatal(errText(e));
+  } finally {
+    retrying = false;
   }
 }
 

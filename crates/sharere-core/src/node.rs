@@ -2,7 +2,7 @@
 //! the protocol router.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -144,7 +144,10 @@ struct Nearby {
     name: String,
     os: String,
     version: String,
+    /// Addresses it announced (or that were probed).
     addrs: Vec<SocketAddr>,
+    /// The address its last hello actually came from: the only one saved.
+    proven: Vec<SocketAddr>,
     /// Found by direct probe (not mDNS): re-checked every probe cycle.
     probed: bool,
 }
@@ -196,6 +199,9 @@ fn lock_data_dir(dir: &Path) -> Result<std::fs::File> {
 }
 
 /// The device's UDP port: chosen once at random and remembered.
+/// Ports a node in this process has just shut down and may still hold.
+static RELEASING: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
 fn persistent_port(dir: &Path) -> u16 {
     let path = dir.join("port");
     if let Some(p) = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u16>().ok()) {
@@ -259,24 +265,32 @@ impl Node {
             Ok(b)
         };
         let port = if config.port != 0 { config.port } else { persistent_port(&config.data_dir) };
+        // Only a port a node in this process just let go of is worth
+        // waiting for (the app restarts its network side when visibility
+        // changes); anything else holding it won't let go.
+        let releasing = RELEASING.lock().unwrap().contains(&port);
         let mut tries = 0;
         let endpoint = loop {
             match builder(port)?.bind().await {
                 Ok(e) => break e,
-                // A node this process just shut down may still be letting
-                // go of the port (the app restarts its network side when
-                // visibility changes): wait a little before giving up on it.
-                Err(e) if tries < 15 => {
-                    debug!(port, "usual port busy ({e}); retrying");
+                Err(e) if releasing && tries < 15 => {
+                    debug!(port, "usual port still in use ({e}); retrying");
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
                 Err(e) => {
-                    warn!(port, "couldn't use the usual port ({e}); using a random one");
-                    break builder(0)?.bind().await.context("binding network endpoint")?;
+                    warn!(port, "couldn't use the usual port ({e}); using a new one");
+                    let e = builder(0)?.bind().await.context("binding network endpoint")?;
+                    // Remember the new port, so the next start uses one that works.
+                    let new = e.addr().ip_addrs().next().map(|a| a.port());
+                    if let (Some(new), 0) = (new, config.port) {
+                        let _ = std::fs::write(config.data_dir.join("port"), new.to_string());
+                    }
+                    break e;
                 }
             }
         };
+        RELEASING.lock().unwrap().remove(&port);
 
         // Saved addresses of paired devices, tried when mDNS is blocked.
         let memory = MemoryLookup::new();
@@ -452,7 +466,7 @@ impl Node {
     }
 
     fn after_pairing(&self, dev: &PairedDevice) {
-        let addrs = self.inner.nearby_tx.borrow().get(&dev.id).map(|n| n.addrs.clone()).unwrap_or_default();
+        let addrs = self.inner.nearby_tx.borrow().get(&dev.id).map(|n| n.proven.clone()).unwrap_or_default();
         if let Err(e) = self.inner.store.seen(&dev.id, None, &addrs) {
             warn!("saving device addresses: {e:#}");
         }
@@ -477,7 +491,7 @@ impl Node {
         skipped: impl FnOnce(&[Skipped]),
     ) -> Result<TransferId> {
         let shared = &self.inner.shared;
-        let cancel = shared.begin(id, to);
+        let cancel = shared.begin(id, to, true);
         let scan = tokio::task::spawn_blocking(move || transfer::collect(&paths));
         let selection = tokio::select! {
             r = scan => match r {
@@ -528,7 +542,7 @@ impl Node {
     ) -> Result<TransferId> {
         // Registered from the start, so Cancel works while we wait below.
         let id = id.unwrap_or_else(rand::random);
-        let cancel = self.inner.shared.begin(id, to);
+        let cancel = self.inner.shared.begin(id, to, true);
         let Some(dev) = self.inner.store.get(&to) else {
             self.inner.shared.end(&id);
             bail!("this device isn't paired yet — pair with it first");
@@ -572,11 +586,21 @@ impl Node {
         // A graceful close waits for every connection to finish closing; an
         // abandoned attempt to reach an offline device can stall that for
         // minutes, so don't wait longer than a few seconds.
+        // The port is released once every copy of this node is dropped; a
+        // node started next in this process waits a little for it.
+        let port = self.local_addrs().first().map(|a| a.port());
+        if let Some(p) = port {
+            RELEASING.lock().unwrap().insert(p);
+        }
         match tokio::time::timeout(Duration::from_secs(3), self.inner.router.shutdown()).await {
             Ok(Err(e)) => warn!("shutdown: {e:#}"),
             Err(_) => debug!("shutdown timed out; closing anyway"),
             Ok(Ok(())) => {}
         }
+        // Outgoing sends still waiting (scanning, looking for the device,
+        // between retries) hold copies of this node: stop them. This comes
+        // after closing the connections, so receivers keep partial data.
+        self.inner.shared.stop_sends();
         // Free the data folder for whoever runs next.
         self.inner.lock.lock().unwrap().take();
     }
@@ -633,18 +657,18 @@ impl Node {
             Ok(Ok((h, used))) => {
                 debug!(%id, name = %h.name, probed, ?used, "device is reachable");
                 self.inner.unanswered.lock().unwrap().remove(&id);
-                // Only addresses proven by the authenticated hello are saved:
-                // iroh also tries addresses it knew already, so if the one
-                // that answered isn't among the announced ones, keep that.
+                // Only the address the authenticated hello actually came from
+                // is saved: announced ones can be spoofed, even next to the
+                // real one.
                 let proven = match used {
-                    Some(u) if !addrs.contains(&u) => vec![u],
-                    _ => addrs.clone(),
+                    Some(u) => vec![u],
+                    None => addrs.clone(),
                 };
                 if let Err(e) = self.inner.store.seen(&id, Some(&h.name), &proven) {
                     warn!("updating paired device: {e:#}");
                 }
                 self.inner.nearby_tx.send_if_modified(|m| {
-                    let new = Nearby { name: h.name, os: h.os, version: h.version, addrs, probed };
+                    let new = Nearby { name: h.name, os: h.os, version: h.version, addrs, proven, probed };
                     if m.get(&id) == Some(&new) {
                         false
                     } else {

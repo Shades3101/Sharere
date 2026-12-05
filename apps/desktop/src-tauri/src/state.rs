@@ -62,8 +62,21 @@ impl AppState {
 
 /// (Re)starts the node with the current settings.
 pub async fn start_node(app: &AppHandle) -> anyhow::Result<()> {
+    start(app, false).await
+}
+
+/// Starts the node unless it is already running (after a startup failure:
+/// a second "Try again" must not restart the node the first one started).
+pub async fn start_if_stopped(app: &AppHandle) -> anyhow::Result<()> {
+    start(app, true).await
+}
+
+async fn start(app: &AppHandle, only_if_stopped: bool) -> anyhow::Result<()> {
     let state = app.state::<AppState>();
     let _g = state.restart.lock().await;
+    if only_if_stopped && state.node.read().await.is_some() {
+        return Ok(());
+    }
     let restarting = state.node.read().await.is_some();
     // Stop the forwarders first: each holds a copy of the old node, and the
     // network port is only released once every copy is gone.

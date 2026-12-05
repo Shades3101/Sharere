@@ -408,7 +408,9 @@ async fn offline_device_fails_fast() {
             .expect("must not hang")
             .unwrap_err();
     assert!(format!("{err:#}").contains("couldn't reach"), "{err:#}");
-    assert!(start.elapsed() < Duration::from_secs(15), "took {:?}", start.elapsed());
+    // Worst case: 4 s waiting for discovery + 10 s connect timeout; the
+    // rest is slack for slow CI machines (a hang would take minutes).
+    assert!(start.elapsed() < Duration::from_secs(20), "took {:?}", start.elapsed());
 }
 
 /// Regression: Cancel used to be ignored while the first connection attempt
@@ -1019,4 +1021,45 @@ async fn refused_send_leaves_nothing_behind() {
     let sel = transfer::collect(&[src.path().join("later.txt")]).unwrap();
     a.node.send_selection_with_id(b.node.id(), sel, None, Some(id)).await.unwrap();
     assert_eq!(std::fs::read(b.dl.join("later.txt")).unwrap(), b"later");
+}
+
+/// Regression (review 3): a changed offer reusing the id of a finished
+/// transfer was answered "already done" and nothing was delivered.
+#[tokio::test]
+async fn changed_offer_after_completion_is_delivered() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("notes.txt");
+    write(&file, b"first version");
+    let id: proto::TransferId = [14; 16];
+    let sel = transfer::collect(std::slice::from_ref(&file)).unwrap();
+    a.node.send_selection_with_id(b.node.id(), sel, None, Some(id)).await.unwrap();
+    // The user edits the file and presses "Try again" on the same row.
+    write(&file, b"second, longer version");
+    let sel = transfer::collect(std::slice::from_ref(&file)).unwrap();
+    a.node.send_selection_with_id(b.node.id(), sel, None, Some(id)).await.unwrap();
+    assert_eq!(std::fs::read(b.dl.join("notes.txt")).unwrap(), b"first version");
+    assert_eq!(std::fs::read(b.dl.join("notes (1).txt")).unwrap(), b"second, longer version");
+}
+
+/// Review 3: when another program holds the saved port, start at once on a
+/// new port and remember it (no waiting, no stale port on every start).
+#[tokio::test]
+async fn busy_saved_port_is_replaced_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let squatter = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let taken = squatter.local_addr().unwrap().port();
+    std::fs::write(data.join("port"), taken.to_string()).unwrap();
+    let mut c = NodeConfig::new(data.clone());
+    c.download_dir = dir.path().join("dl");
+    let start = std::time::Instant::now();
+    let node = Node::start(c).await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
+    let port = loopback(&node).port();
+    assert_ne!(port, taken);
+    assert_eq!(std::fs::read_to_string(data.join("port")).unwrap(), port.to_string());
 }

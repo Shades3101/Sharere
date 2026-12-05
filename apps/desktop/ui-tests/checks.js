@@ -13,9 +13,11 @@ async function run() {
     const b = document.getElementById("fatal");
     const buttons = [...b.querySelectorAll("button")].map((x) => x.textContent);
     check("startup failure offers Try again and Quit", !b.hidden && buttons.includes("Try again") && buttons.includes("Quit Sharere"), buttons.join(","));
-    b.querySelector("button").click();
+    const again = b.querySelector("button");
+    again.click();
+    again.click(); // double-click
     await sleep(300);
-    check("Try again restarts and hides the banner", count("retry_start") === 1 && b.hidden);
+    check("Try again restarts once and hides the banner", count("retry_start") === 1 && b.hidden, `retry_start x${count("retry_start")}`);
     return report();
   }
 

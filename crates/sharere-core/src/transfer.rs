@@ -585,6 +585,12 @@ async fn send_worker(
 
 /// Peer-supplied text shown to the user: no control/formatting characters
 /// (except newlines and tabs), bounded length.
+/// Fingerprint of everything an offer asks to deliver.
+fn offer_digest(o: &Offer) -> [u8; 32] {
+    let bytes = postcard::to_allocvec(&(&o.entries, &o.text)).unwrap_or_default();
+    *blake3::hash(&bytes).as_bytes()
+}
+
 pub fn clean_text(s: &str) -> String {
     s.chars()
         .filter(|c| (!c.is_control() || matches!(c, '\n' | '\t')) && !sanitize::is_deceptive(*c))
@@ -680,8 +686,10 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
         has_text: offer.text.is_some(),
     };
 
-    // Retries of a transfer the user already accepted don't ask again.
-    let ask = shared.accept_mode() == AcceptMode::Ask && !shared.was_accepted(peer, id);
+    // Retries of an offer the user already accepted don't ask again; a
+    // different offer under the same id does.
+    let digest = offer_digest(&offer);
+    let ask = shared.accept_mode() == AcceptMode::Ask && !shared.was_accepted(peer, id, digest);
     if ask {
         match shared.ask(id, peer, info.clone(), &conn).await {
             Ask::Accept => {}
@@ -698,12 +706,19 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
             }
         }
     }
-    shared.mark_accepted(peer, id);
+    shared.mark_accepted(peer, id, digest);
 
     // A retry of the same transfer replaces any older connection for it,
     // and waits until the old handler has stopped writing.
     let lock = shared.transfer_lock(peer, id, &conn);
     let _guard = lock.lock().await;
+    // The attempt we waited for may have just finished this transfer.
+    if shared.completed(peer, id).is_some() {
+        let _ = wire::write_frame(&mut ctl_s, &Reply::Completed).await;
+        let _ = ctl_s.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+        return Ok(());
+    }
     let cancel = shared.begin(id, peer);
     shared.set_conn(id, &conn);
     let progress = Arc::new(AtomicU64::new(0));
@@ -802,6 +817,8 @@ async fn receive_accepted(
             .map_err(|e| failed(format!("can't create the download folder {}: {e}", root.display())))?;
         check_path_lengths(&root, &offer.entries)?;
         let offsets = prepare_partial(&pdir, &offer.entries).await?;
+        // In use again: the stale-data sweep judges age by this.
+        let _ = filetime::set_file_mtime(&pdir, filetime::FileTime::now());
         hide_dir(&root.join(PARTIAL_DIR));
         let needed: u64 = offer.entries.iter().zip(&offsets).map(|(e, o)| e.size() - o).sum();
         let avail = fs4::available_space(&root).unwrap_or(u64::MAX);
@@ -817,7 +834,8 @@ async fn receive_accepted(
                 avail.saturating_sub(reserved) / 1_000_000
             )));
         }
-        _reservation = Some(shared.reserve(needed));
+        progress.store(offsets.iter().sum(), Ordering::Relaxed);
+        _reservation = Some(shared.reserve(needed, progress.clone()));
         offsets
     } else {
         Vec::new()
@@ -1082,7 +1100,7 @@ fn finalize(root: &Path, pdir: &Path, entries: &[Entry]) -> Result<Vec<PathBuf>>
         let top = e.path.split('/').next().expect("validated");
         if !mapping.contains_key(top) {
             let is_dir = e.is_dir() || e.path.contains('/');
-            let name = unique_name(root, top, is_dir, &mut taken);
+            let name = unique_name(root, top, is_dir, &mut taken)?;
             tops.push(root.join(&name));
             mapping.insert(top, name);
         }
@@ -1172,11 +1190,18 @@ fn split_ext(name: &str, is_dir: bool) -> (&str, Option<&str>) {
 /// `stem (n).ext`, shortening the stem so the name stays within 255 bytes.
 fn numbered(stem: &str, ext: Option<&str>, n: u32) -> String {
     let suffix = format!(" ({n})");
+    // A very long "extension" is really part of the name: number the end.
+    let joined;
+    let (stem, ext) = match ext {
+        Some(e) if e.len() > 32 => {
+            joined = format!("{stem}.{e}");
+            (joined.as_str(), None)
+        }
+        _ => (stem, ext),
+    };
     let ext_len = ext.map_or(0, |e| e.len() + 1);
     let mut stem = stem.to_string();
-    while stem.len() + suffix.len() + ext_len > 255 {
-        stem.pop();
-    }
+    while stem.len() + suffix.len() + ext_len > 255 && stem.pop().is_some() {}
     match ext {
         Some(ext) => format!("{stem}{suffix}.{ext}"),
         None => format!("{stem}{suffix}"),
@@ -1184,27 +1209,43 @@ fn numbered(stem: &str, ext: Option<&str>, n: u32) -> String {
 }
 
 /// `name`, or `name (1)`, `name (2)`… — first one free in `root`.
-pub fn unique_name(root: &Path, name: &str, is_dir: bool, taken: &mut HashSet<String>) -> String {
+pub fn unique_name(root: &Path, name: &str, is_dir: bool, taken: &mut HashSet<String>) -> Result<String> {
     let (stem, ext) = split_ext(name, is_dir);
-    let free = |c: &str, taken: &HashSet<String>| {
-        // Anything but "doesn't exist" (including errors) counts as taken.
-        matches!(std::fs::symlink_metadata(root.join(c)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            && !taken.contains(&sanitize::collision_key(c))
-            && c != PARTIAL_DIR
-    };
     let mut candidate = name.to_string();
     let mut n = 1;
-    while !free(&candidate, taken) {
+    let mut errors = 0;
+    loop {
+        // Anything but "doesn't exist" counts as taken.
+        let missing = match std::fs::symlink_metadata(root.join(&candidate)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                // The same error for every name (name too long for this
+                // file system, a vanished network drive…): give up.
+                errors += 1;
+                if errors >= 20 {
+                    bail!("can't check names in {}: {e}", root.display());
+                }
+                false
+            }
+            Ok(_) => false,
+        };
+        if missing && !taken.contains(&sanitize::collision_key(&candidate)) && candidate != PARTIAL_DIR {
+            break;
+        }
+        if n > 100_000 {
+            bail!("no free name for {name:?} in {}", root.display());
+        }
         candidate = numbered(stem, ext, n);
         n += 1;
     }
     taken.insert(sanitize::collision_key(&candidate));
-    candidate
+    Ok(candidate)
 }
 
 /// Deletes partial downloads untouched for 2 days. Only touches folders
-/// Sharere itself created (named `<peer>-<transfer id>`).
-pub fn cleanup_stale_partials(download_dir: &Path) {
+/// Sharere itself created (named `<peer>-<transfer id>`), never the ones in
+/// `in_use`, and judges age by the newest file inside.
+pub fn cleanup_stale_partials(download_dir: &Path, in_use: &HashSet<String>) {
     let Ok(dir) = std::fs::read_dir(download_dir.join(PARTIAL_DIR)) else { return };
     let max_age = Duration::from_secs(2 * 24 * 3600);
     for e in dir.flatten() {
@@ -1213,13 +1254,17 @@ pub fn cleanup_stale_partials(download_dir: &Path) {
             let b = n.as_bytes();
             b.len() == 16 + 1 + 32 && b[16] == b'-' && n.chars().filter(|c| *c != '-').all(|c| c.is_ascii_hexdigit())
         });
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > max_age);
-        if ours && old {
+        if !ours || name.to_str().is_some_and(|n| in_use.contains(n)) {
+            continue;
+        }
+        let age = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        let mut newest = age(&e.path());
+        for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+            if let Some(a) = age(&f.path()) {
+                newest = Some(newest.map_or(a, |n| n.min(a)));
+            }
+        }
+        if newest.is_some_and(|a| a > max_age) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
@@ -1236,12 +1281,12 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), b"").unwrap();
         std::fs::create_dir(dir.path().join("Docs")).unwrap();
         let mut taken = HashSet::new();
-        assert_eq!(unique_name(dir.path(), "a.txt", false, &mut taken), "a (1).txt");
-        assert_eq!(unique_name(dir.path(), "Docs", true, &mut taken), "Docs (1)");
-        assert_eq!(unique_name(dir.path(), "new.tar.gz", false, &mut taken), "new.tar.gz");
-        assert_eq!(unique_name(dir.path(), "NEW.tar.gz", false, &mut taken), "NEW.tar (1).gz");
-        assert_eq!(unique_name(dir.path(), ".bashrc", false, &mut taken), ".bashrc");
-        assert_eq!(unique_name(dir.path(), PARTIAL_DIR, true, &mut taken), ".partial (1)");
+        assert_eq!(unique_name(dir.path(), "a.txt", false, &mut taken).unwrap(), "a (1).txt");
+        assert_eq!(unique_name(dir.path(), "Docs", true, &mut taken).unwrap(), "Docs (1)");
+        assert_eq!(unique_name(dir.path(), "new.tar.gz", false, &mut taken).unwrap(), "new.tar.gz");
+        assert_eq!(unique_name(dir.path(), "NEW.tar.gz", false, &mut taken).unwrap(), "NEW.tar (1).gz");
+        assert_eq!(unique_name(dir.path(), ".bashrc", false, &mut taken).unwrap(), ".bashrc");
+        assert_eq!(unique_name(dir.path(), PARTIAL_DIR, true, &mut taken).unwrap(), ".partial (1)");
     }
 
     #[test]
@@ -1250,6 +1295,23 @@ mod tests {
         let n = numbered(&long, Some("mp4"), 12);
         assert!(n.len() <= 255, "{}", n.len());
         assert!(n.ends_with(" (12).mp4"));
+    }
+
+    /// Regression (review 2): a name whose part after the last dot is very
+    /// long made numbering loop forever while holding the save lock.
+    #[test]
+    fn numbering_always_ends() {
+        let n = numbered("ab", Some(&"x".repeat(252)), 1);
+        assert!(n.len() <= 255 && n.ends_with(" (1)"), "{n}");
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ab.{}", "x".repeat(252));
+        std::fs::write(dir.path().join(&name), b"").unwrap();
+        let got = unique_name(dir.path(), &name, false, &mut HashSet::new()).unwrap();
+        assert!(got.ends_with(" (1)") && got.len() <= 255, "{got}");
+        // A folder that can't be checked at all (here: it is a file) is an
+        // error, not an endless search.
+        let file = dir.path().join(&name);
+        assert!(unique_name(&file, "x.txt", false, &mut HashSet::new()).is_err());
     }
 
     #[test]
@@ -1262,9 +1324,33 @@ mod tests {
         let old = filetime::FileTime::from_unix_time(1_000_000, 0);
         filetime::set_file_mtime(&ours, old).unwrap();
         filetime::set_file_mtime(p.join("my-own-folder"), old).unwrap();
-        cleanup_stale_partials(dir.path());
+        cleanup_stale_partials(dir.path(), &HashSet::new());
         assert!(!ours.exists());
         assert!(p.join("my-own-folder").exists());
+    }
+
+    /// Regression (review 2): the hourly sweep judged age by the folder's
+    /// own date, so it could delete a transfer that was being resumed.
+    #[test]
+    fn stale_cleanup_spares_folders_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(PARTIAL_DIR);
+        let old = filetime::FileTime::from_unix_time(1_000_000, 0);
+        let folder = |c: &str| {
+            let f = p.join(format!("{}-{}", c.repeat(16), "b".repeat(32)));
+            std::fs::create_dir_all(&f).unwrap();
+            f
+        };
+        // Old folder, but a file inside was written just now.
+        let written = folder("a");
+        std::fs::write(written.join("0.part"), b"new data").unwrap();
+        filetime::set_file_mtime(&written, old).unwrap();
+        // Old folder of a transfer that is running right now.
+        let running = folder("c");
+        filetime::set_file_mtime(&running, old).unwrap();
+        let in_use: HashSet<String> = [running.file_name().unwrap().to_str().unwrap().to_string()].into();
+        cleanup_stale_partials(dir.path(), &in_use);
+        assert!(written.exists() && running.exists());
     }
 
     #[test]
@@ -1273,14 +1359,20 @@ mod tests {
         let root = dir.path().join("Stuff");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("ok.txt"), b"x").unwrap();
-        std::fs::write(root.join("Icon\r"), b"x").unwrap(); // macOS custom-icon file
-        std::fs::write(root.join("sub").join("trailing."), b"x").unwrap();
+        // Storable on every OS, but disguises its extension.
+        std::fs::write(root.join("sub").join("invoice\u{202E}fdp.exe"), b"x").unwrap();
+        // Windows can't even create these (review 2: the test failed there).
         #[cfg(unix)]
-        std::os::unix::fs::symlink("ok.txt", root.join("link")).unwrap();
+        {
+            std::fs::write(root.join("Icon\r"), b"x").unwrap(); // macOS custom-icon file
+            std::fs::write(root.join("sub").join("trailing."), b"x").unwrap();
+            std::os::unix::fs::symlink("ok.txt", root.join("link")).unwrap();
+        }
         let sel = collect(std::slice::from_ref(&root)).unwrap();
         let paths: Vec<_> = sel.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["Stuff", "Stuff/ok.txt", "Stuff/sub"]);
-        assert!(sel.skipped.len() >= 2, "{:?}", sel.skipped);
+        let expected = if cfg!(unix) { 4 } else { 1 };
+        assert_eq!(sel.skipped.len(), expected, "{:?}", sel.skipped);
     }
 
     #[test]

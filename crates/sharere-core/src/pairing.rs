@@ -56,9 +56,13 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const NONCE_DELAY: Duration = Duration::from_secs(1);
 /// Cap on the extra delay after abandoned attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// How long the initiator has to reveal its nonce (it does so at once).
+const REVEAL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Pairing messages (public only so tests can play a misbehaving peer).
+#[doc(hidden)]
 #[derive(Debug, Serialize, Deserialize)]
-enum Msg {
+pub enum Msg {
     Start { name: String, os: String, commit: [u8; 32] },
     Nonce { name: String, os: String, nonce: [u8; 32] },
     Reveal { nonce: [u8; 32] },
@@ -170,7 +174,8 @@ pub async fn pair(
     };
     wire::write_frame(&mut send, &start).await?;
     // The responder may delay its answer (see the module docs).
-    let reply = tokio::time::timeout(MAX_BACKOFF + STEP_TIMEOUT, next(&mut recv)).await;
+    // It may also wait for its turn (another pairing in progress).
+    let reply = tokio::time::timeout(MAX_BACKOFF + STEP_TIMEOUT * 2, next(&mut recv)).await;
     let (name, os, nonce_r) = match reply {
         Ok(Ok(Msg::Nonce { name, os, nonce })) => (clean_name(&name), clean_name(&os), nonce),
         Ok(Ok(Msg::Decision { .. })) | Ok(Err(_)) => {
@@ -230,8 +235,10 @@ async fn respond(shared: &Arc<Shared>, store: &Store, my_id: EndpointId, conn: &
         refuse(&mut send).await;
         bail!("hidden: pairing request refused");
     }
-    // One pairing at a time keeps the UI simple and limits spam.
-    let Ok(_busy) = shared.pairing_busy.try_lock() else {
+    // One pairing at a time keeps the UI simple and limits code guessing.
+    // Wait a little for a turn instead of refusing at once, so a stranger
+    // that sends "Start" and goes silent can't lock everyone else out.
+    let Ok(_busy) = tokio::time::timeout(STEP_TIMEOUT, shared.pairing_busy.lock()).await else {
         refuse(&mut send).await;
         bail!("already pairing with another device");
     };
@@ -247,8 +254,8 @@ async fn respond(shared: &Arc<Shared>, store: &Store, my_id: EndpointId, conn: &
     let nonce = Msg::Nonce { name: shared.device_name(), os: std::env::consts::OS.into(), nonce: nonce_r };
     wire::write_frame(&mut send, &nonce).await?;
     let started = Instant::now();
-    let revealed = match next_step(&mut recv).await {
-        Ok(Msg::Reveal { nonce }) if blake3::hash(&nonce).as_bytes() == &commit => Some(nonce),
+    let revealed = match tokio::time::timeout(REVEAL_TIMEOUT, next(&mut recv)).await {
+        Ok(Ok(Msg::Reveal { nonce })) if blake3::hash(&nonce).as_bytes() == &commit => Some(nonce),
         _ => None,
     };
     let Some(nonce_i) = revealed else {
@@ -257,9 +264,11 @@ async fn respond(shared: &Arc<Shared>, store: &Store, my_id: EndpointId, conn: &
         tracing::warn!(%peer, aborted_attempts = *a, "pairing attempt abandoned before the reveal");
         bail!("pairing handshake abandoned after {:?}", started.elapsed());
     };
-    *shared.pairing_aborts.lock().unwrap() = 0;
     let code = code(&peer, &my_id, &nonce_i, &nonce_r);
     confirm_and_exchange(shared, store, &mut send, &mut recv, peer, name, os, code).await?;
+    // Only a completed pairing resets the slow-down: revealing and then
+    // walking away must not wipe it.
+    *shared.pairing_aborts.lock().unwrap() = 0;
     let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     Ok(())
 }

@@ -206,8 +206,11 @@ async fn resumes_from_partial_file() {
     // The sender's first progress report starts at (or after) the resume point.
     let mut first = None;
     while let Ok(e) = ev.try_recv() {
+        // (A busy machine can report "0" once before the receiver answers.)
         if let Event::Progress { done, .. } = e {
-            first.get_or_insert(done);
+            if done > 0 {
+                first.get_or_insert(done);
+            }
         }
     }
     assert!(first.unwrap() >= half as u64);
@@ -565,8 +568,11 @@ async fn resume_keeps_unchanged_files_when_selection_changes() {
     assert_eq!(std::fs::read(b.dl.join("Set/notes.txt")).unwrap(), b"version two");
     let mut first = None;
     while let Ok(e) = ev.try_recv() {
+        // (A busy machine can report "0" once before the receiver answers.)
         if let Event::Progress { done, .. } = e {
-            first.get_or_insert(done);
+            if done > 0 {
+                first.get_or_insert(done);
+            }
         }
     }
     assert!(first.unwrap() >= half as u64, "the big file's partial data must be kept");
@@ -853,4 +859,117 @@ async fn pairing_prompt_closes_when_the_other_side_leaves() {
     assert!(start.elapsed() < Duration::from_secs(20), "took {:?}", start.elapsed());
     assert!(!b.node.confirm_pair(&pair_id, true), "the prompt must be gone");
     assert!(!b.node.is_paired(&a.node.id()));
+}
+
+/// Regression (review 2): a stranger that sent the first pairing message
+/// and went silent held the pairing slot, and every other request was
+/// refused at once. Now a request waits for its turn.
+#[tokio::test]
+async fn silent_stranger_does_not_lock_out_pairing() {
+    use sharere_core::pairing;
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    let c = peer("C", AcceptMode::Auto).await;
+    link(&c.node, &b.node);
+    let stranger = c.node.endpoint().connect(b.node.id(), pairing::ALPN).await.unwrap();
+    let (mut s, _r) = stranger.open_bi().await.unwrap();
+    let start = pairing::Msg::Start { name: "C".into(), os: "x".into(), commit: [0; 32] };
+    wire::write_frame(&mut s, &start).await.unwrap(); // ...and never reveals
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    pair_up(&a.node, &b.node).await;
+    stranger.close(0u32.into(), b"");
+}
+
+/// Regression (review 2): forgetting a device didn't stop a transfer whose
+/// offer was still arriving (it wasn't registered yet).
+#[tokio::test]
+async fn forgetting_closes_connections_that_have_not_started() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    let conn = a.node.endpoint().connect(b.node.id(), proto::ALPN).await.unwrap();
+    let (mut s, _r) = conn.open_bi().await.unwrap();
+    s.write_all(&[0, 0, 0]).await.unwrap(); // an offer that is still "arriving"
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(b.node.forget(&a.node.id()).unwrap());
+    tokio::time::timeout(Duration::from_secs(3), conn.closed()).await.expect("connection closed by forgetting");
+}
+
+/// Regression (review 2): in "Ask" mode, a different offer reusing the id
+/// of an accepted-then-failed transfer was received without asking.
+#[tokio::test]
+async fn changed_offer_under_the_same_id_asks_again() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Ask).await;
+    pair_up(&a.node, &b.node).await;
+    let mut bev = b.node.events();
+    let id: proto::TransferId = [11; 16];
+
+    let c1 = a.node.endpoint().connect(b.node.id(), proto::ALPN).await.unwrap();
+    let (mut s1, mut r1) = c1.open_bi().await.unwrap();
+    wire::write_frame(&mut s1, &one_file_offer(id, "small.txt", 3)).await.unwrap();
+    let shown = next_event(&mut bev, |e| match e {
+        Event::Incoming { transfer } => Some(transfer.id),
+        _ => None,
+    })
+    .await;
+    assert!(b.node.respond(&shown, true));
+    let _: Reply = tokio::time::timeout(T, wire::expect_frame(&mut r1)).await.unwrap().unwrap();
+    c1.close(2u32.into(), b"lost");
+    next_event(&mut bev, |e| matches!(e, Event::Failed { .. }).then_some(())).await;
+
+    let c2 = a.node.endpoint().connect(b.node.id(), proto::ALPN).await.unwrap();
+    let (mut s2, _r2) = c2.open_bi().await.unwrap();
+    wire::write_frame(&mut s2, &one_file_offer(id, "something-else.bin", 50_000)).await.unwrap();
+    let asked = next_event(&mut bev, |e| match e {
+        Event::Incoming { transfer } => Some(transfer.names),
+        _ => None,
+    })
+    .await;
+    assert_eq!(asked, ["something-else.bin"]);
+}
+
+/// Regression (review 2): a hidden device still told any stranger its
+/// name, system and version.
+#[tokio::test]
+async fn hidden_device_does_not_say_hello_to_strangers() {
+    use sharere_core::hello::{self, Hello};
+    let c = peer("C", AcceptMode::Auto).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = NodeConfig::new(dir.path().join("data"));
+    cfg.advertise = false;
+    cfg.device_name = "Secret laptop".into();
+    cfg.download_dir = dir.path().join("dl");
+    let hidden = Node::start(cfg).await.unwrap();
+    link(&c.node, &hidden);
+    let conn = c.node.endpoint().connect(hidden.id(), hello::ALPN).await.unwrap();
+    let (mut s, mut r) = conn.open_bi().await.unwrap();
+    let _ = wire::write_frame(&mut s, &Hello::local("C")).await;
+    let _ = s.finish();
+    let reply = tokio::time::timeout(Duration::from_secs(5), wire::read_frame::<Hello>(&mut r)).await.unwrap();
+    assert!(!matches!(reply, Ok(Some(_))), "hidden device answered: {reply:?}");
+}
+
+/// Regression (review 2): restarting the node in the same process (the app
+/// does this when visibility changes) lost the fixed port while the old
+/// node was still letting go of it.
+#[tokio::test]
+async fn restart_keeps_the_port_while_the_old_node_lets_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = || {
+        let mut c = NodeConfig::new(dir.path().join("data"));
+        c.download_dir = dir.path().join("dl");
+        c
+    };
+    let first = Node::start(cfg()).await.unwrap();
+    let port = loopback(&first).port();
+    let straggler = first.clone(); // e.g. a command still running on the old node
+    first.shutdown().await;
+    drop(first);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(straggler);
+    });
+    let second = Node::start(cfg()).await.unwrap();
+    assert_eq!(loopback(&second).port(), port);
 }

@@ -31,7 +31,7 @@ fn is_forbidden_char(c: char) -> bool {
 /// "invoiceexe.pdf". Never legitimately needed in a file or device name.
 pub fn is_deceptive(c: char) -> bool {
     matches!(c,
-        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' |
+        '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' |
         '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
@@ -206,6 +206,15 @@ mod tests {
         assert!(safe_relative("invoice\u{202E}fdp.exe").is_err());
         assert!(safe_relative("a\u{200B}b").is_err());
         assert!(safe_relative("\u{FEFF}x").is_err());
+    }
+
+    /// Regression (review 2): zero-width joiners are part of emoji
+    /// sequences and of Persian and Indic spelling; they don't reorder text.
+    #[test]
+    fn joiners_in_real_names_are_fine() {
+        assert!(safe_relative("Family \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}.jpg").is_ok());
+        assert!(safe_relative("\u{06AF}\u{0632}\u{0627}\u{0631}\u{0634}\u{200C}\u{0647}\u{0627}.pdf").is_ok());
+        assert!(safe_relative("a\u{200E}b").is_err(), "direction marks stay refused");
     }
 
     proptest::proptest! {

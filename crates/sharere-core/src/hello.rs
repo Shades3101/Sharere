@@ -1,8 +1,8 @@
 //! `sharere/hello/1`: tiny handshake to learn a device's name before
-//! showing it in the device list. Open to any peer; reveals only the name,
-//! OS and app version.
+//! showing it in the device list. Open to any peer (only paired ones when
+//! this device is hidden); reveals only the name, OS and app version.
 
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{bail, Result};
 use iroh::{
@@ -12,7 +12,7 @@ use iroh::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{shared::Shared, wire};
+use crate::{shared::Shared, store::Store, wire};
 
 /// A hello is tiny; anything bigger is refused before it is read.
 const MAX_HELLO: usize = 512;
@@ -56,29 +56,35 @@ pub fn clean_name(s: &str) -> String {
     }
 }
 
-/// Ask `id` who it is.
-pub async fn query(endpoint: &Endpoint, addr: EndpointAddr, my_name: &str) -> Result<Hello> {
+/// Ask `id` who it is. Also returns the address the answer came from, which
+/// may differ from the ones given (iroh tries every address it knows).
+pub async fn query(endpoint: &Endpoint, addr: EndpointAddr, my_name: &str) -> Result<(Hello, Option<SocketAddr>)> {
     let id = addr.id;
     let conn = wire::connect(endpoint, addr, ALPN).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
     wire::write_frame(&mut send, &Hello::local(my_name)).await?;
     send.finish()?;
     let reply: Hello = wire::expect_frame_max(&mut recv, MAX_HELLO).await?;
+    let used = conn.paths().iter().find(|p| p.is_selected()).and_then(|p| match p.remote_addr() {
+        iroh::TransportAddr::Ip(a) => Some(*a),
+        _ => None,
+    });
     conn.close(0u32.into(), b"bye");
     if conn.remote_id() != id {
         bail!("connected to the wrong device");
     }
-    Ok(reply.sanitized())
+    Ok((reply.sanitized(), used))
 }
 
 #[derive(Clone)]
 pub struct HelloHandler {
     shared: Arc<Shared>,
+    store: Arc<Store>,
 }
 
 impl HelloHandler {
-    pub fn new(shared: Arc<Shared>) -> Self {
-        Self { shared }
+    pub fn new(shared: Arc<Shared>, store: Arc<Store>) -> Self {
+        Self { shared, store }
     }
 }
 
@@ -90,6 +96,11 @@ impl std::fmt::Debug for HelloHandler {
 
 impl ProtocolHandler for HelloHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        // A hidden device stays silent towards devices it isn't paired with.
+        if !self.shared.config.advertise && !self.store.is_paired(&conn.remote_id()) {
+            conn.close(0u32.into(), b"bye");
+            return Ok(());
+        }
         // Open to anyone, so everything is small and time-limited.
         let me = Hello::local(&self.shared.device_name());
         let res = tokio::time::timeout(HELLO_DEADLINE, async {

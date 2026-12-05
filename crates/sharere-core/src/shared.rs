@@ -22,12 +22,30 @@ use crate::{
 /// How long an incoming offer waits for the user before it is declined.
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a finished transfer is remembered, so a retry of it (after a
-/// lost final message) is answered "already done" instead of re-sent.
+/// lost final message) is answered "already done" instead of re-sent. Also
+/// how long an accepted offer can be retried without asking again.
 const COMPLETED_TTL: Duration = Duration::from_secs(3600);
 
 type TransferLock = Arc<tokio::sync::Mutex<()>>;
 /// When a transfer finished, and where its files went.
 type Completed = (Instant, Vec<PathBuf>);
+/// When an offer was accepted, and a digest of exactly what it contained.
+type Accepted = (Instant, [u8; 32]);
+
+/// Disk space held for one running receive: what it still has to write.
+struct Held {
+    needed: u64,
+    /// Progress counter of the transfer, and its value when space was held.
+    progress: Arc<AtomicU64>,
+    base: u64,
+}
+
+impl Held {
+    fn outstanding(&self) -> u64 {
+        let written = self.progress.load(Ordering::Relaxed).saturating_sub(self.base);
+        self.needed.saturating_sub(written)
+    }
+}
 
 /// Settings that can change while the node runs.
 #[derive(Debug, Clone)]
@@ -97,10 +115,13 @@ pub struct Shared {
     next_token: AtomicU64,
     transfers: Mutex<HashMap<TransferId, Active>>,
     recv_locks: Mutex<HashMap<(EndpointId, TransferId), TransferLock>>,
-    accepted: Mutex<HashSet<(EndpointId, TransferId)>>,
+    accepted: Mutex<HashMap<(EndpointId, TransferId), Accepted>>,
     completed: Mutex<HashMap<(EndpointId, TransferId), Completed>>,
     superseded: Mutex<HashSet<usize>>,
-    reserved: AtomicU64,
+    held: Mutex<HashMap<u64, Held>>,
+    /// Open connections from paired devices (by stable id), so forgetting a
+    /// device closes them even before a transfer is registered.
+    peer_conns: Mutex<HashMap<usize, (EndpointId, Connection)>>,
     /// Pairing confirmations waiting for the user, by pair id.
     pub pending_pairs: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     /// Held while answering an incoming pairing request.
@@ -126,10 +147,11 @@ impl Shared {
             next_token: AtomicU64::new(1),
             transfers: Mutex::new(HashMap::new()),
             recv_locks: Mutex::new(HashMap::new()),
-            accepted: Mutex::new(HashSet::new()),
+            accepted: Mutex::new(HashMap::new()),
             completed: Mutex::new(HashMap::new()),
             superseded: Mutex::new(HashSet::new()),
-            reserved: AtomicU64::new(0),
+            held: Mutex::new(HashMap::new()),
+            peer_conns: Mutex::new(HashMap::new()),
             pending_pairs: Mutex::new(HashMap::new()),
             pairing_busy: tokio::sync::Mutex::new(()),
             pairing_aborts: Mutex::new(0),
@@ -197,11 +219,21 @@ impl Shared {
         self.pending.lock().unwrap().values().map(|p| p.info.clone()).collect()
     }
 
-    pub fn mark_accepted(&self, peer: EndpointId, id: TransferId) {
-        self.accepted.lock().unwrap().insert((peer, id));
+    /// Remembers that the user accepted this exact offer (`digest`), so an
+    /// automatic retry of it doesn't ask again.
+    pub fn mark_accepted(&self, peer: EndpointId, id: TransferId, digest: [u8; 32]) {
+        let mut a = self.accepted.lock().unwrap();
+        a.retain(|_, (at, _)| at.elapsed() < COMPLETED_TTL);
+        a.insert((peer, id), (Instant::now(), digest));
     }
-    pub fn was_accepted(&self, peer: EndpointId, id: TransferId) -> bool {
-        self.accepted.lock().unwrap().contains(&(peer, id))
+    /// True if this exact offer was accepted recently. A different offer
+    /// under the same id must be asked about again.
+    pub fn was_accepted(&self, peer: EndpointId, id: TransferId, digest: [u8; 32]) -> bool {
+        self.accepted
+            .lock()
+            .unwrap()
+            .get(&(peer, id))
+            .is_some_and(|(at, d)| *d == digest && at.elapsed() < COMPLETED_TTL)
     }
     pub fn forget_accepted(&self, peer: EndpointId, id: TransferId) {
         self.accepted.lock().unwrap().remove(&(peer, id));
@@ -258,6 +290,7 @@ impl Shared {
 
     /// Stops everything involving `peer` (used when a device is forgotten).
     pub fn drop_peer(&self, peer: &EndpointId) {
+        self.accepted.lock().unwrap().retain(|(p, _), _| p != peer);
         let ids: Vec<TransferId> =
             self.pending.lock().unwrap().iter().filter(|(_, p)| p.peer == *peer).map(|(id, _)| *id).collect();
         for id in ids {
@@ -269,6 +302,31 @@ impl Shared {
                 c.close(close::NOT_PAIRED.into(), b"not paired");
             }
         }
+        for (p, c) in self.peer_conns.lock().unwrap().values() {
+            if p == peer {
+                c.close(close::NOT_PAIRED.into(), b"not paired");
+            }
+        }
+    }
+
+    /// Tracks a connection from a paired device until the guard is dropped.
+    /// Call it *before* checking that the device is paired: then a device
+    /// forgotten in between is either refused or has its connection closed.
+    pub fn track(self: &Arc<Self>, conn: &Connection) -> Tracked {
+        let key = conn.stable_id();
+        self.peer_conns.lock().unwrap().insert(key, (conn.remote_id(), conn.clone()));
+        Tracked { shared: self.clone(), key }
+    }
+
+    /// Names of the partial-data folders of transfers running right now
+    /// (`<peer>-<transfer id>`), which the stale-data sweep must leave alone.
+    pub fn active_partials(&self) -> HashSet<String> {
+        self.transfers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, a)| format!("{}-{}", &a.peer.to_string()[..16], crate::proto::hex(id)))
+            .collect()
     }
 
     /// Per-(peer, transfer) lock for the receive side. If an older
@@ -312,24 +370,77 @@ impl Shared {
 
     // ── disk space reservations ──
 
+    /// Disk space still to be written by running receives. Bytes already
+    /// written are no longer counted: they are gone from the free space.
     pub fn reserved(&self) -> u64 {
-        self.reserved.load(Ordering::SeqCst)
+        self.held.lock().unwrap().values().map(Held::outstanding).sum()
     }
 
-    /// Reserves disk space for a receive until the guard is dropped.
-    pub fn reserve(self: &Arc<Self>, bytes: u64) -> Reservation {
-        self.reserved.fetch_add(bytes, Ordering::SeqCst);
-        Reservation { shared: self.clone(), bytes }
+    /// Holds `needed` bytes of disk space for a receive until the guard is
+    /// dropped, shrinking as `progress` grows past its current value.
+    pub fn reserve(self: &Arc<Self>, needed: u64, progress: Arc<AtomicU64>) -> Reservation {
+        let key = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let base = progress.load(Ordering::Relaxed);
+        self.held.lock().unwrap().insert(key, Held { needed, progress, base });
+        Reservation { shared: self.clone(), key }
     }
 }
 
 pub struct Reservation {
     shared: Arc<Shared>,
-    bytes: u64,
+    key: u64,
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.shared.reserved.fetch_sub(self.bytes, Ordering::SeqCst);
+        self.shared.held.lock().unwrap().remove(&self.key);
+    }
+}
+
+pub struct Tracked {
+    shared: Arc<Shared>,
+    key: usize,
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.shared.peer_conns.lock().unwrap().remove(&self.key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression (review 2): bytes already written were counted twice
+    /// (gone from free space *and* still reserved), so a second transfer
+    /// was declined for lack of space that was really there.
+    #[test]
+    fn reservation_shrinks_as_data_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::new(NodeConfig::new(dir.path().to_path_buf()));
+        let progress = Arc::new(AtomicU64::new(1_000)); // resumed: 1000 bytes were already there
+        let r = shared.reserve(10_000, progress.clone());
+        assert_eq!(shared.reserved(), 10_000);
+        progress.fetch_add(4_000, Ordering::Relaxed);
+        assert_eq!(shared.reserved(), 6_000);
+        progress.fetch_add(60_000, Ordering::Relaxed);
+        assert_eq!(shared.reserved(), 0);
+        drop(r);
+        assert_eq!(shared.reserved(), 0);
+    }
+
+    /// Regression (review 2): "already accepted" was keyed by id only, so a
+    /// different offer reusing the id skipped the "Ask" prompt.
+    #[test]
+    fn acceptance_is_for_one_exact_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::new(NodeConfig::new(dir.path().to_path_buf()));
+        let peer = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        shared.mark_accepted(peer, [7; 16], [1; 32]);
+        assert!(shared.was_accepted(peer, [7; 16], [1; 32]));
+        assert!(!shared.was_accepted(peer, [7; 16], [2; 32]));
+        shared.drop_peer(&peer);
+        assert!(!shared.was_accepted(peer, [7; 16], [1; 32]), "forgetting a device clears it");
     }
 }

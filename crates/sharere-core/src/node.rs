@@ -12,7 +12,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use iroh::{
     address_lookup::memory::MemoryLookup,
-    endpoint::{presets, Connection, IdleTimeout, PortmapperConfig, QuicTransportConfig, VarInt},
+    endpoint::{presets, BindOpts, Connection, IdleTimeout, PortmapperConfig, QuicTransportConfig, VarInt},
     protocol::{AcceptError, ProtocolHandler, Router},
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
 };
@@ -229,7 +229,8 @@ impl Node {
             // Bound what one peer can make us buffer: a connection-wide
             // window and only the streams our protocols actually use.
             .receive_window(VarInt::from_u32(CONNECTION_WINDOW.max(config.stream_window)))
-            .max_concurrent_bidi_streams(VarInt::from_u32(2))
+            // (the speed test uses one bidirectional stream per data stream)
+            .max_concurrent_bidi_streams(VarInt::from_u32(DATA_STREAMS as u32 + 2))
             .max_concurrent_uni_streams(VarInt::from_u32(DATA_STREAMS as u32 + 2))
             .send_window(config.stream_window as u64 * 8)
             // Notice a vanished peer (crash, sleep, Wi-Fi gone) within ~15 s.
@@ -245,20 +246,35 @@ impl Node {
                 .portmapper_config(PortmapperConfig::Disabled)
                 .transport_config(transport.clone());
             if port != 0 {
+                // IPv6 is optional: some machines have it switched off.
                 b = b
                     .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))
                     .context("invalid bind address")?
-                    .bind_addr(SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)))
+                    .bind_addr_with_opts(
+                        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+                        BindOpts::default().set_is_required(false),
+                    )
                     .context("invalid bind address")?;
             }
             Ok(b)
         };
         let port = if config.port != 0 { config.port } else { persistent_port(&config.data_dir) };
-        let endpoint = match builder(port)?.bind().await {
-            Ok(e) => e,
-            Err(e) => {
-                warn!(port, "couldn't use the usual port ({e}); using a random one");
-                builder(0)?.bind().await.context("binding network endpoint")?
+        let mut tries = 0;
+        let endpoint = loop {
+            match builder(port)?.bind().await {
+                Ok(e) => break e,
+                // A node this process just shut down may still be letting
+                // go of the port (the app restarts its network side when
+                // visibility changes): wait a little before giving up on it.
+                Err(e) if tries < 15 => {
+                    debug!(port, "usual port busy ({e}); retrying");
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(e) => {
+                    warn!(port, "couldn't use the usual port ({e}); using a random one");
+                    break builder(0)?.bind().await.context("binding network endpoint")?;
+                }
             }
         };
 
@@ -278,14 +294,20 @@ impl Node {
             .context("starting LAN discovery (mDNS)")?;
         lookup.add(mdns.clone());
 
-        transfer::cleanup_stale_partials(&config.download_dir);
+        transfer::cleanup_stale_partials(&config.download_dir, &HashSet::new());
         let my_id = endpoint.id();
         let shared = Shared::new(config);
         let router = Router::builder(endpoint)
-            .accept(hello::ALPN, hello::HelloHandler::new(shared.clone()))
+            .accept(hello::ALPN, hello::HelloHandler::new(shared.clone(), store.clone()))
             .accept(pairing::ALPN, pairing::PairHandler { shared: shared.clone(), store: store.clone(), my_id })
-            .accept(proto::ALPN, PairedOnly { store: store.clone(), inner: ReceiveHandler::new(shared.clone()) })
-            .accept(bench::ALPN, PairedOnly { store: store.clone(), inner: bench::BenchHandler })
+            .accept(
+                proto::ALPN,
+                PairedOnly { shared: shared.clone(), store: store.clone(), inner: ReceiveHandler::new(shared.clone()) },
+            )
+            .accept(
+                bench::ALPN,
+                PairedOnly { shared: shared.clone(), store: store.clone(), inner: bench::BenchHandler },
+            )
             .spawn();
 
         let node = Node {
@@ -552,11 +574,17 @@ impl Node {
         };
         self.inner.hello_inflight.lock().unwrap().remove(&id);
         match res {
-            Ok(Ok(h)) => {
-                debug!(%id, name = %h.name, probed, "device is reachable");
+            Ok(Ok((h, used))) => {
+                debug!(%id, name = %h.name, probed, ?used, "device is reachable");
                 self.inner.unanswered.lock().unwrap().remove(&id);
-                // Only addresses proven by an authenticated hello are saved.
-                if let Err(e) = self.inner.store.seen(&id, Some(&h.name), &addrs) {
+                // Only addresses proven by the authenticated hello are saved:
+                // iroh also tries addresses it knew already, so if the one
+                // that answered isn't among the announced ones, keep that.
+                let proven = match used {
+                    Some(u) if !addrs.contains(&u) => vec![u],
+                    _ => addrs.clone(),
+                };
+                if let Err(e) = self.inner.store.seen(&id, Some(&h.name), &proven) {
                     warn!("updating paired device: {e:#}");
                 }
                 self.inner.nearby_tx.send_if_modified(|m| {
@@ -669,6 +697,16 @@ impl Node {
                     }
                 }
             }
+            // Unpaired devices nearby: refresh their names now and then too
+            // (a rename shows up without waiting for a new announcement).
+            if refresh {
+                for (id, n) in nearby.iter().filter(|(id, n)| !n.probed && !self.inner.store.is_paired(id)) {
+                    let (node, id, addrs) = (self.clone(), *id, n.addrs.clone());
+                    checks.spawn(async move {
+                        node.greet(id, addrs, false).await;
+                    });
+                }
+            }
             let retry: Vec<(EndpointId, Vec<SocketAddr>)> =
                 self.inner.unanswered.lock().unwrap().iter().map(|(k, v)| (*k, v.clone())).collect();
             for (id, addrs) in retry {
@@ -686,7 +724,8 @@ impl Node {
         loop {
             tokio::time::sleep(Duration::from_secs(3600)).await;
             let dir = self.download_dir();
-            let _ = tokio::task::spawn_blocking(move || transfer::cleanup_stale_partials(&dir)).await;
+            let in_use = self.inner.shared.active_partials();
+            let _ = tokio::task::spawn_blocking(move || transfer::cleanup_stale_partials(&dir, &in_use)).await;
         }
     }
 
@@ -747,6 +786,7 @@ impl Node {
 /// disconnected before a single message is read.
 #[derive(Clone)]
 struct PairedOnly<H> {
+    shared: Arc<Shared>,
     store: Arc<Store>,
     inner: H,
 }
@@ -759,6 +799,9 @@ impl<H> std::fmt::Debug for PairedOnly<H> {
 
 impl<H: ProtocolHandler> ProtocolHandler for PairedOnly<H> {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        // Tracked first, so forgetting the device right after the check
+        // still closes this connection.
+        let _tracked = self.shared.track(&conn);
         if !self.store.is_paired(&conn.remote_id()) {
             debug!(peer = %conn.remote_id(), "rejected: not paired");
             conn.close(close::NOT_PAIRED.into(), b"not paired");
@@ -772,14 +815,20 @@ fn ip_addr(id: EndpointId, addrs: &[SocketAddr]) -> EndpointAddr {
     EndpointAddr::from_parts(id, addrs.iter().copied().map(TransportAddr::Ip))
 }
 
-/// If a peer advertises one of *our own* IPs, it runs on this machine (two
+/// If a peer advertises only *our own* IPs, it runs on this machine (two
 /// copies for testing): talk to it over loopback only. Traffic to our own
 /// Wi-Fi/Ethernet address can be filtered or slowed by the OS (macOS's Local
 /// Network privacy drops it for some apps), while loopback always works.
+/// Another machine can share *some* address with us (Docker or VM network
+/// adapters use the same IPs everywhere), so one match isn't enough.
 fn with_loopback(addrs: Vec<SocketAddr>, local: &[SocketAddr]) -> Vec<SocketAddr> {
     let mine: HashSet<std::net::IpAddr> = local.iter().map(|a| a.ip()).collect();
+    let is_mine = |a: &SocketAddr| mine.contains(&a.ip()) || a.ip().is_loopback();
+    if addrs.is_empty() || !addrs.iter().all(is_mine) {
+        return addrs;
+    }
     let mut loopback: Vec<SocketAddr> = Vec::new();
-    for a in addrs.iter().filter(|a| mine.contains(&a.ip()) || a.ip().is_loopback()) {
+    for a in &addrs {
         let l = match a {
             SocketAddr::V4(v4) => SocketAddr::from(([127, 0, 0, 1], v4.port())),
             SocketAddr::V6(v6) => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port())),
@@ -812,11 +861,15 @@ mod tests {
 
     #[test]
     fn loopback_added_only_for_own_ips() {
-        let local: Vec<SocketAddr> = vec!["192.168.1.5:1111".parse().unwrap()];
-        let same = with_loopback(vec!["192.168.1.5:2222".parse().unwrap(), "10.9.9.9:2222".parse().unwrap()], &local);
+        let local: Vec<SocketAddr> = vec!["192.168.1.5:1111".parse().unwrap(), "172.17.0.1:1111".parse().unwrap()];
+        let same = with_loopback(vec!["192.168.1.5:2222".parse().unwrap(), "172.17.0.1:2222".parse().unwrap()], &local);
         assert_eq!(same, vec!["127.0.0.1:2222".parse::<SocketAddr>().unwrap()]);
         let other = with_loopback(vec!["192.168.1.9:2222".parse().unwrap()], &local);
         assert_eq!(other.len(), 1);
+        // Regression (review 2): another machine with Docker shares the
+        // 172.17.0.1 bridge address; its real addresses must be kept.
+        let docker: Vec<SocketAddr> = vec!["192.168.1.9:2222".parse().unwrap(), "172.17.0.1:2222".parse().unwrap()];
+        assert_eq!(with_loopback(docker.clone(), &local), docker);
     }
 
     #[test]

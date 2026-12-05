@@ -108,15 +108,19 @@ pub async fn send_paths(
     let to = device_id(&id)?;
     let tid = transfer_id(&transfer)?;
     let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let selection = tokio::task::spawn_blocking(move || sharere_core::transfer::collect(&paths))
-        .await
-        .map_err(err)?
-        .map_err(|e| format!("{e:#}"))?;
-    if !selection.skipped.is_empty() {
-        let items: Vec<&Skipped> = selection.skipped.iter().collect();
+    // Registered before the files are scanned, so Cancel works right away.
+    let report = |skipped: &[Skipped]| {
+        if skipped.is_empty() {
+            return;
+        }
+        // Lossy text: a name that isn't valid Unicode can't go into JSON as is.
+        let items: Vec<_> = skipped
+            .iter()
+            .map(|s| serde_json::json!({ "path": s.path.to_string_lossy(), "reason": s.reason }))
+            .collect();
         let _ = app.emit("sharere://skipped", serde_json::json!({ "transfer": transfer, "items": items }));
-    }
-    node.send_selection_with_id(to, selection, None, Some(tid))
+    };
+    node.send_paths_with_id(to, paths, tid, report)
         .await
         .map(|id| sharere_core::proto::hex(&id))
         .map_err(|e| format!("{e:#}"))
@@ -227,6 +231,13 @@ pub async fn set_autostart(app: AppHandle, enabled: bool) -> R<()> {
         al.disable()
     }
     .map_err(err)
+}
+
+/// Tries to start the network side again after it failed (for example
+/// because the command-line tool was using the same data folder).
+#[tauri::command]
+pub async fn retry_start(app: AppHandle) -> R<()> {
+    crate::state::start_node(&app).await.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]

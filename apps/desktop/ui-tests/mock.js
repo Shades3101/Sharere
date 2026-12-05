@@ -1,0 +1,36 @@
+
+// Fake backend: records commands, lets checks.js control replies and events.
+(function () {
+  // Headless Chrome here has no display, so animation frames never come.
+  window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 16);
+  const handlers = {};
+  window.calls = [];
+  window.pendingSends = [];       // [{args, resolve, reject}]
+  window.pairReply = null;        // {resolve, reject} of the current "pair"
+  window.failStartup = location.hash === "#fatal";
+  const devices = [
+    { id: "aa11", name: "Work PC", os: "windows", paired: true, online: true, addrs: [], version: "0.1.0" },
+    { id: "cc33", name: "Other Mac", os: "macos", paired: false, online: true, addrs: [], version: "0.1.0" },
+  ];
+  const info = { id: "ff", version: "0.1.0", os: "macos", autostart: false,
+    settings: { device_name: "Me", download_dir: "/x", ask_before_receiving: false, visible: true } };
+  window.emit = (name, payload) => (handlers[name] || []).forEach((h) => h({ payload }));
+  const invoke = (cmd, args) => {
+    window.calls.push([cmd, args]);
+    switch (cmd) {
+      case "startup_status": return window.failStartup ? Promise.reject("data folder in use") : Promise.resolve(true);
+      case "retry_start": window.failStartup = false; return Promise.resolve(null);
+      case "app_info": return Promise.resolve(info);
+      case "list_devices": return Promise.resolve(devices);
+      case "pending_offers": case "take_pending_paths": return Promise.resolve([]);
+      case "send_paths": return new Promise((resolve, reject) => window.pendingSends.push({ args, resolve, reject }));
+      case "pair": return new Promise((resolve, reject) => { window.pairReply = { resolve, reject }; });
+      default: return Promise.resolve(true);
+    }
+  };
+  window.__TAURI__ = {
+    core: { invoke },
+    event: { listen: async (name, cb) => { (handlers[name] = handlers[name] || []).push(cb); return () => {}; } },
+    webview: { getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }) },
+  };
+})();

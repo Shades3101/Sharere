@@ -15,6 +15,7 @@ const state = {
   transfers: new Map(),   // id -> transfer view model
   rows: new Map(),        // id -> { el, title, sub, bar, actions, key }
   sendPaths: new Map(),   // transfer id -> { device, paths } for "Try again"
+  sendGen: new Map(),     // transfer id -> number of the latest attempt
   incoming: [],           // queue of incoming offers awaiting a decision
   pair: null,             // current pairing dialog state
   cancelledPairs: new Set(), // peers whose pairing the user cancelled while connecting
@@ -235,9 +236,15 @@ function startSend(deviceId, paths, resumeId = null) {
   // A second click on "Try again" must not start the same transfer twice.
   if (resumeId && state.transfers.get(resumeId)?.status === "active") return false;
   const id = resumeId || newId();
+  // A late failure of an older attempt (e.g. from before a restart) must
+  // not mark the attempt that is running now as failed.
+  const gen = (state.sendGen.get(id) || 0) + 1;
+  state.sendGen.set(id, gen);
   state.sendPaths.set(id, { device: deviceId, paths });
   addPendingRow(id, dev, paths.map(baseName));
-  invoke("send_paths", { id: deviceId, paths, transfer: id }).catch((e) => sendRejected(id, e));
+  invoke("send_paths", { id: deviceId, paths, transfer: id }).catch((e) => {
+    if (state.sendGen.get(id) === gen) sendRejected(id, e);
+  });
   return true;
 }
 
@@ -355,7 +362,13 @@ function updateRow(t) {
     row.key = key;
     const acts = [];
     if (t.status === "active") {
-      acts.push(h("button", { class: "btn small", onclick: () => invoke("cancel", { id: t.id }).catch(() => {}) }, "Cancel"));
+      const shownAt = performance.now();
+      acts.push(h("button", { class: "btn small", onclick: () => {
+        // This button appears where "Try again" was: ignore the second
+        // click of a double-click, which would cancel the retry at once.
+        if (performance.now() - shownAt < 600) return;
+        invoke("cancel", { id: t.id }).catch(() => {});
+      } }, "Cancel"));
     } else if (t.status === "done" && !sending && t.savedTo.length) {
       acts.push(h("button", { class: "btn small", onclick: () => invoke("reveal", { path: t.savedTo[0] }).catch((e) => toast(errText(e), "error")) }, "Show in folder"));
     } else if (t.status === "failed" && sending && retry) {
@@ -410,6 +423,9 @@ async function startPairing(device) {
       state.pair = { ...state.pair, phase: "error", error: errText(e) };
       showPair();
     }
+  } finally {
+    // A cancel that never met a code must not decline the next request.
+    state.cancelledPairs.delete(device.id);
   }
 }
 
@@ -617,12 +633,22 @@ function onEvent(ev) {
   }
 }
 
-function onText({ from, text, copied }) {
+function onText({ id, from, text, copied }) {
+  const t = state.transfers.get(id);
+  if (t) { t.copied = copied; renderTransfers(); }
   if (copied) return toast(`Text from ${from} copied to your clipboard`);
-  // Couldn't copy it automatically: show it so it isn't lost.
-  $("text-title").textContent = `Text from ${from}`;
-  $("text-body").value = text;
-  if (!$("text-dialog").open) $("text-dialog").showModal();
+  // Couldn't copy it automatically: show it so it isn't lost, keeping any
+  // earlier text that is still on screen.
+  const dlg = $("text-dialog");
+  const body = $("text-body");
+  if (dlg.open && body.value) {
+    $("text-title").textContent = "Texts received";
+    body.value += `\n\n— from ${from} —\n${text}`;
+  } else {
+    $("text-title").textContent = `Text from ${from}`;
+    body.value = text;
+  }
+  if (!dlg.open) dlg.showModal();
 }
 
 function onSkipped({ transfer, items }) {
@@ -698,9 +724,25 @@ function wireUi() {
 }
 
 function showFatal(msg) {
-  $("fatal").textContent = `Sharere couldn't start: ${msg}`;
+  // Settings (and its Quit button) need a running app, so offer both here.
+  $("fatal").replaceChildren(
+    h("p", {}, `Sharere couldn't start: ${msg}`),
+    h("div", { class: "row-actions" },
+      h("button", { class: "btn small", onclick: retryStart }, "Try again"),
+      h("button", { class: "btn small", onclick: () => invoke("quit") }, "Quit Sharere")),
+  );
   $("fatal").hidden = false;
   $("me-name").textContent = "Not running";
+}
+
+async function retryStart() {
+  try {
+    await invoke("retry_start");
+    $("fatal").hidden = true;
+    await loadState();
+  } catch (e) {
+    showFatal(errText(e));
+  }
 }
 
 async function loadState() {

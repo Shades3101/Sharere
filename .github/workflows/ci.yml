@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
 
 env:
@@ -32,4 +32,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --workspace
+        # Run every test program even if one fails, so nothing is hidden.
+        run: cargo test --workspace --no-fail-fast
+      - name: Window checks (headless Chrome)
+        if: runner.os != 'Windows'
+        run: bash apps/desktop/ui-tests/run.sh

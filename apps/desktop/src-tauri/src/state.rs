@@ -65,12 +65,16 @@ pub async fn start_node(app: &AppHandle) -> anyhow::Result<()> {
     let state = app.state::<AppState>();
     let _g = state.restart.lock().await;
     let restarting = state.node.read().await.is_some();
-    if let Some(old) = state.node.write().await.take() {
-        old.shutdown().await;
-    }
+    // Stop the forwarders first: each holds a copy of the old node, and the
+    // network port is only released once every copy is gone.
     for h in state.forwarders.lock().unwrap().drain(..) {
         h.abort();
     }
+    if let Some(old) = state.node.write().await.take() {
+        old.shutdown().await;
+    }
+    // Let the aborted tasks finish dropping their copies.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     if restarting {
         // Anything that was running on the old node has stopped.
         let _ = app.emit("sharere://restarted", ());
@@ -176,15 +180,17 @@ async fn forward_events(app: AppHandle, node: Node) {
                     }
                 }
             }
-            Event::TextReceived { from_name, text, .. } => {
+            Event::TextReceived { id, from_name, text, .. } => {
                 let copied = app.clipboard().write_text(text.clone()).is_ok();
                 let body = if copied { "Copied to your clipboard" } else { "Open Sharere to see it" };
                 notify(&app, &format!("Text from {from_name}"), body);
                 if !copied {
                     show_window(&app);
                 }
-                let _ = app
-                    .emit("sharere://text", serde_json::json!({ "from": from_name, "text": text, "copied": copied }));
+                let _ = app.emit(
+                    "sharere://text",
+                    serde_json::json!({ "id": id, "from": from_name, "text": text, "copied": copied }),
+                );
             }
             Event::Failed { id, error } => {
                 if let Some(t) = transfers.remove(id) {

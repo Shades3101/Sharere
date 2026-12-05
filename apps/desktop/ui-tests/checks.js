@@ -1,0 +1,86 @@
+// Window checks run by run.sh. Each "check" prints PASS or FAIL.
+
+// Scripted checks for the second-review UI fixes. Results go into <pre id=results>.
+const out = [];
+const check = (name, ok, detail = "") => out.push(`${ok ? "PASS" : "FAIL"} ${name}${detail ? " — " + detail : ""}`);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const rowOf = (id) => state.rows.get(id);
+const count = (cmd) => calls.filter(([c]) => c === cmd).length;
+
+async function run() {
+  await sleep(400);
+  if (location.hash === "#fatal") {
+    const b = document.getElementById("fatal");
+    const buttons = [...b.querySelectorAll("button")].map((x) => x.textContent);
+    check("startup failure offers Try again and Quit", !b.hidden && buttons.includes("Try again") && buttons.includes("Quit Sharere"), buttons.join(","));
+    b.querySelector("button").click();
+    await sleep(300);
+    check("Try again restarts and hides the banner", count("retry_start") === 1 && b.hidden);
+    return report();
+  }
+
+  // 1. A late failure from an older attempt doesn't mark the retry failed.
+  startSend("aa11", ["/x/big.bin"]);
+  const id = pendingSends[0].args.transfer;
+  onRestarted();                                    // network side restarted
+  check("row shows interrupted", state.transfers.get(id).status === "failed");
+  startSend("aa11", ["/x/big.bin"], id);           // user clicks Try again
+  pendingSends[0].reject("couldn't reach the device");  // the OLD attempt fails late
+  await sleep(50);
+  check("stale failure ignored", state.transfers.get(id).status === "active", state.transfers.get(id).status);
+  pendingSends[1].reject("real failure");
+  await sleep(50);
+  check("current attempt's failure still shown", state.transfers.get(id).status === "failed");
+
+  // 2. Double-click on Try again doesn't cancel the retry.
+  await sleep(50);
+  let btn = rowOf(id).actions.querySelector("button");
+  check("Try again button shown", btn && btn.textContent === "Try again", btn && btn.textContent);
+  btn.click();
+  await sleep(120);                                // next animation frame: button swapped to Cancel
+  btn = rowOf(id).actions.querySelector("button");
+  const cancelsBefore = count("cancel");
+  btn && btn.click();                              // second half of the double-click
+  check("button became Cancel", btn && btn.textContent === "Cancel", btn && btn.textContent);
+  check("double-click doesn't cancel", count("cancel") === cancelsBefore);
+  await sleep(700);
+  rowOf(id).actions.querySelector("button").click();
+  check("a later click does cancel", count("cancel") === cancelsBefore + 1);
+
+  // 3. A pairing cancelled while connecting, that fails before a code,
+  //    doesn't auto-decline the next request from that device.
+  startPairing(state.devices.find((d) => d.id === "cc33"));
+  await sleep(50);
+  document.getElementById("pair-no").click();      // Cancel while "Contacting…"
+  pairReply.reject("the other device didn't answer");
+  await sleep(50);
+  const declinesBefore = calls.filter(([c, a]) => c === "confirm_pair" && a && a.accept === false).length;
+  emit("sharere://event", { type: "pair_code", pair_id: "p2", peer: "cc33", peer_name: "Other Mac", code: "123456" });
+  await sleep(50);
+  const declinesAfter = calls.filter(([c, a]) => c === "confirm_pair" && a && a.accept === false).length;
+  check("next pairing request is shown, not auto-declined", declinesAfter === declinesBefore && document.getElementById("pair-dialog").open);
+  document.getElementById("pair-dialog").close(); state.pair = null;
+
+  // 4. Received text that couldn't be copied is labelled correctly, and a
+  //    second one doesn't replace the first.
+  const tt = (tid) => ({ id: tid, direction: "receive", peer: "aa11", peer_name: "Work PC", files: 0, folders: 0, total_bytes: 0, names: [], has_text: true });
+  emit("sharere://event", { type: "started", transfer: tt("t1") });
+  emit("sharere://text", { id: "t1", from: "Work PC", text: "first text", copied: false });
+  emit("sharere://event", { type: "completed", id: "t1", saved_to: [] });
+  emit("sharere://event", { type: "started", transfer: tt("t2") });
+  emit("sharere://text", { id: "t2", from: "Work PC", text: "second text", copied: false });
+  emit("sharere://event", { type: "completed", id: "t2", saved_to: [] });
+  await sleep(120);
+  const sub = rowOf("t1").sub.textContent;
+  check("uncopied text says Received", sub === "Received", sub);
+  const body = document.getElementById("text-body").value;
+  check("both texts kept", body.includes("first text") && body.includes("second text"), JSON.stringify(body));
+  report();
+}
+function report() {
+  const pre = document.createElement("pre");
+  pre.id = "results";
+  pre.textContent = out.join("\n");
+  document.body.append(pre);
+}
+window.addEventListener("load", () => run().catch((e) => { out.push("ERROR " + e.stack); report(); }));

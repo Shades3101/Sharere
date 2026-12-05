@@ -63,6 +63,7 @@ fn main() {
         .manage(AppState::new(data_dir))
         .invoke_handler(tauri::generate_handler![
             commands::startup_status,
+            commands::retry_start,
             commands::app_info,
             commands::list_devices,
             commands::pending_offers,

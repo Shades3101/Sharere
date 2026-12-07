@@ -25,6 +25,8 @@
       case "app_info": return Promise.resolve(info);
       case "diagnostics": return Promise.resolve("Sharere 0.1.0 on macos\n--- recent log ---\nline");
       case "copy_text": window.copied = args.text; return Promise.resolve(null);
+      case "check_update": return Promise.resolve(window.offerUpdate ? { version: "9.9.9", notes: "Newer" } : null);
+      case "install_update": return new Promise(() => {}); // the real one restarts the app
       case "save_settings": info.settings = { ...args.settings, name_confirmed: true }; return Promise.resolve(null);
       case "list_devices": return Promise.resolve(devices);
       case "pending_offers": case "take_pending_paths": return Promise.resolve([]);

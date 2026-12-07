@@ -22,11 +22,16 @@ fi
 
 fail=0
 for scenario in "" "#fatal" "#welcome"; do
-  result=$("$chrome" --headless=new --disable-gpu --no-first-run --no-sandbox --user-data-dir="$out/profile" \
-      --virtual-time-budget=8000 --dump-dom "file://$out/index.html$scenario" 2>/dev/null |
-    python3 -c 'import sys, re, html
+  # Headless Chrome occasionally stalls; give up on a run after 60 s.
+  "$chrome" --headless=new --disable-gpu --no-first-run --no-sandbox --user-data-dir="$out/profile" \
+      --virtual-time-budget=8000 --dump-dom "file://$out/index.html$scenario" > "$out/dom.html" 2>/dev/null &
+  pid=$!
+  for _ in $(seq 600); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  result=$(python3 -c 'import sys, re, html
 m = re.search(r"<pre id=\"results\">(.*?)</pre>", sys.stdin.read(), re.S)
-print(html.unescape(m.group(1)) if m else "NO RESULTS")')
+print(html.unescape(m.group(1)) if m else "NO RESULTS")' < "$out/dom.html")
   echo "$result"
   if echo "$result" | grep -qE '^(FAIL|ERROR)|NO RESULTS'; then fail=1; fi
 done

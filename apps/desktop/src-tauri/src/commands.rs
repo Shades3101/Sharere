@@ -229,6 +229,18 @@ pub async fn diagnostics(app: AppHandle, state: State<'_, AppState>) -> R<String
     Ok(out)
 }
 
+/// A newer Sharere, if one has been published.
+#[tauri::command]
+pub async fn check_update(app: AppHandle) -> R<Option<crate::update::UpdateInfo>> {
+    crate::update::check(&app).await
+}
+
+/// Installs the newer Sharere and restarts into it.
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> R<()> {
+    crate::update::install(&app).await
+}
+
 #[tauri::command]
 pub async fn open_logs(app: AppHandle, state: State<'_, AppState>) -> R<()> {
     let dir = crate::logs::dir(&state.data_dir);

@@ -99,6 +99,21 @@ async function run() {
   const sendsBefore = pendingSends.length;
   check("sending to it is refused", startSend("dd44", ["/x/a.txt"]) === false && pendingSends.length === sendsBefore);
 
+  // 7. An available update shows a bar; installing it is asked for once.
+  window.offerUpdate = true;
+  await checkUpdate();
+  const bar = document.getElementById("update-bar");
+  check("update bar shown", !bar.hidden && bar.textContent.includes("9.9.9"), bar.textContent);
+  const install = bar.querySelector("button.primary");
+  install.click(); install.click();
+  await sleep(50);
+  // A transfer from the checks above is still running, so it asks first.
+  const confirmDlg = document.getElementById("confirm-dialog");
+  check("asks before stopping transfers", confirmDlg.open && count("install_update") === 0);
+  document.getElementById("confirm-yes").click();
+  await sleep(50);
+  check("install requested once", count("install_update") === 1 && install.disabled, `x${count("install_update")}`);
+
   // 6. Copy diagnostics puts the report on the clipboard.
   document.getElementById("set-diag").click();
   await sleep(100);

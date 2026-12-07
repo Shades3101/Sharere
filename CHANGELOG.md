@@ -18,6 +18,10 @@ All notable changes to Sharere are recorded here. The format follows
 - On first launch the app asks what to call this device (once; also for
   0.1.0 installs that never set a name). The suggested name on macOS is
   the computer's friendly name, e.g. "Sam's MacBook Pro".
+- Automatic updates: the app checks the public releases repository every
+  6 hours and offers **Update and restart**; Settings has **Check for
+  updates**. Updates are verified against Sharere's signing key before
+  they're installed. (0.1.0 must be updated by hand once.)
 - Roadmap (`docs/ROADMAP.md`) and this changelog.
 
 ### Fixed

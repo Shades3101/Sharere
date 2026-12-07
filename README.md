@@ -140,6 +140,28 @@ You can only build each installer on its own OS. The **Build installers**
 GitHub Actions workflow (`.github/workflows/release.yml`) builds all of them:
 run it from the Actions tab or push a tag such as `v0.1.0`.
 
+### Releases and updates
+
+Sharere follows [semantic versioning](docs/ROADMAP.md#versioning-rules).
+To release:
+
+1. Set `version` in the workspace `Cargo.toml`, and move the changelog's
+   *Unreleased* section under that version.
+2. Commit, tag `vX.Y.Z` and push the tag. The workflow refuses a tag that
+   doesn't match `Cargo.toml` or has no changelog section, then builds every
+   installer and update file.
+3. When it has finished, run `scripts/publish-release.sh vX.Y.Z`. It signs
+   the update files, writes `latest.json` and publishes everything to the
+   public [sharere-releases](https://github.com/Shades3101/sharere-releases)
+   repository. Installed apps (0.2.0 and later) check it every 6 hours and
+   offer **Update and restart**.
+
+The apps only install updates signed with Sharere's update key. The key
+never leaves the computer that publishes: `~/.tauri/sharere-updater.key`
+and `~/.tauri/sharere-updater.password`, not in the repository and not on
+GitHub. **Keep a backup of both files**: without them, installed apps can't
+be updated automatically and need a manual reinstall.
+
 ### Trying it with the command line
 
 ```sh

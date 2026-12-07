@@ -51,5 +51,16 @@
       "signingIdentity": "-"
     }
   },
-  "mainBinaryName": "Sharere"
+  "mainBinaryName": "Sharere",
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQzRDI0QzkyMjI4RDFFMDYKUldRR0hvMGlra3pTMCs4Nm10MXFPT1FQL1ZEYzhsOHEyTm8rTHhUcTdLQmQwd3RGdFJ1NmlBN3cK",
+      "endpoints": [
+        "https://github.com/Shades3101/sharere-releases/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
 }

@@ -5,6 +5,7 @@ mod commands;
 mod logs;
 mod state;
 mod tray;
+mod update;
 
 use std::path::Path;
 
@@ -57,6 +58,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::new(data_dir))
         .invoke_handler(tauri::generate_handler![
             commands::startup_status,
@@ -76,6 +78,8 @@ fn main() {
             commands::reveal,
             commands::copy_text,
             commands::diagnostics,
+            commands::check_update,
+            commands::install_update,
             commands::open_logs,
             commands::open_downloads,
             commands::choose_folder,

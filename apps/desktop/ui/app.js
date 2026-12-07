@@ -546,6 +546,7 @@ async function saveSettings(e) {
 async function refreshInfo() {
   state.info = await invoke("app_info");
   $("me-name").textContent = state.info.settings.device_name;
+  $("set-version").textContent = state.info.version;
   $("me-dot").classList.toggle("on", state.info.settings.visible);
   $("me").title = state.info.settings.visible ? "This device — visible to your devices" : "This device — hidden on this network";
   $("fatal").hidden = true;
@@ -725,6 +726,7 @@ function wireUi() {
   $("settings-form").addEventListener("submit", saveSettings);
   $("set-cancel").addEventListener("click", () => $("settings-dialog").close());
   $("name-form").addEventListener("submit", saveName);
+  $("set-update").addEventListener("click", () => checkUpdate(false));
   // Escape keeps the suggested name rather than leaving it unconfirmed.
   $("name-dialog").addEventListener("cancel", (e) => { e.preventDefault(); $("name-form").requestSubmit(); });
   $("set-diag").addEventListener("click", async () => {
@@ -741,6 +743,52 @@ function wireUi() {
     const dir = await invoke("choose_folder").catch(() => null);
     if (dir) $("set-dir").value = dir;
   });
+}
+
+// ───────────────────────── updates ─────────────────────────
+
+const UPDATE_EVERY = 6 * 60 * 60 * 1000;
+
+/** Looks for a newer Sharere; `quiet` skips messages when there's none. */
+async function checkUpdate(quiet = true) {
+  let update = null;
+  try {
+    update = await invoke("check_update");
+  } catch (e) {
+    if (!quiet) toast(`Couldn't check for updates: ${errText(e)}`, "error");
+    return;
+  }
+  if (!update) {
+    if (!quiet) toast(`Sharere ${state.info?.version ?? ""} is the latest version.`);
+    return;
+  }
+  $("update-bar").replaceChildren(
+    h("p", {}, `Sharere ${update.version} is available. You have ${state.info?.version ?? "an older version"}.`),
+    h("div", { class: "row-actions" },
+      h("button", { class: "btn primary small", onclick: installUpdate }, "Update and restart"),
+      h("button", { class: "btn small", onclick: () => { $("update-bar").hidden = true; } }, "Later")),
+  );
+  $("update-bar").hidden = false;
+}
+
+let installing = false;
+async function installUpdate() {
+  if (installing) return; // also while the question below is open
+  installing = true;
+  const busy = [...state.transfers.values()].some((t) => t.status === "active");
+  if (busy && !(await ask("Stop running transfers?", "Updating restarts Sharere, which stops transfers in progress. They can be resumed afterwards.", "Update"))) {
+    installing = false;
+    return;
+  }
+  for (const b of $("update-bar").querySelectorAll("button")) b.disabled = true;
+  $("update-bar").querySelector("p").textContent = "Downloading the update…";
+  try {
+    await invoke("install_update"); // restarts the app when done
+  } catch (e) {
+    installing = false;
+    $("update-bar").hidden = true;
+    toast(errText(e), "error");
+  }
 }
 
 function showFatal(msg) {
@@ -794,9 +842,15 @@ async function saveName(e) {
   }
 }
 
+let updatesScheduled = false;
 async function loadState() {
   await refreshInfo();
   askForName();
+  if (!updatesScheduled) {
+    updatesScheduled = true;
+    setTimeout(() => checkUpdate(), 5000);
+    setInterval(() => checkUpdate(), UPDATE_EVERY);
+  }
   state.devices = await invoke("list_devices");
   renderDevices();
   for (const t of await invoke("pending_offers").catch(() => [])) queueIncoming(t);

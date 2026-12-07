@@ -38,18 +38,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # platform: the key the updater uses (see scripts/latest_json.py).
           - name: windows
             os: windows-latest
             bundles: nsis
+            platform: windows-x86_64
           - name: macos-apple-silicon
             os: macos-latest
             bundles: app,dmg
+            platform: darwin-aarch64
           - name: macos-intel
             os: macos-15-intel
             bundles: app,dmg
+            platform: darwin-x86_64
           - name: linux
             os: ubuntu-22.04
             bundles: deb,appimage
+            platform: linux-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -74,8 +79,14 @@ jobs:
         shell: bash
         run: |
           mkdir out
-          cp target/release/bundle/nsis/*.exe target/release/bundle/dmg/*.dmg \
-             target/release/bundle/deb/*.deb target/release/bundle/appimage/*.AppImage out/ 2>/dev/null || true
+          b=target/release/bundle
+          cp $b/nsis/*.exe $b/dmg/*.dmg $b/deb/*.deb $b/appimage/*.AppImage out/ 2>/dev/null || true
+          # macOS update file: the app, packed. (Windows and Linux update
+          # with the installer / AppImage itself.) Signed later, on the
+          # computer that holds the update key: scripts/publish-release.sh.
+          if [ -d $b/macos/Sharere.app ]; then
+            COPYFILE_DISABLE=1 tar -czf "out/Sharere-${{ matrix.platform }}.app.tar.gz" -C $b/macos Sharere.app
+          fi
           # The command-line tool, named per platform so the files don't clash.
           if [ -f target/release/sharere-cli.exe ]; then
             cp target/release/sharere-cli.exe "out/sharere-cli-${{ matrix.name }}.exe"
@@ -93,7 +104,7 @@ jobs:
         run: |
           tag="$GITHUB_REF_NAME"
           # Release notes: this version's section of CHANGELOG.md.
-          awk -v v="${tag#v}" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
+          awk -v v="${tag#v}" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} /^\[[^]]+\]: / {next} on' CHANGELOG.md > notes.md
           # The four jobs race to create it; whoever is second just uploads.
           gh release view "$tag" >/dev/null 2>&1 \
             || gh release create "$tag" --title "Sharere $tag" --notes-file notes.md \

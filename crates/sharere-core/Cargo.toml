@@ -25,6 +25,7 @@ filetime.workspace = true
 unicode-normalization.workspace = true
 
 [dev-dependencies]
+libc = "0.2"
 tempfile = "3"
 proptest = "1.12"
 postcard.workspace = true

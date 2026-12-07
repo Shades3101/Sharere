@@ -5206,6 +5206,7 @@ dependencies = [
  "hostname",
  "iroh",
  "iroh-mdns-address-lookup",
+ "libc",
  "n0-future",
  "postcard",
  "proptest",

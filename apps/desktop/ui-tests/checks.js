@@ -84,6 +84,11 @@ async function run() {
   check("incompatible device says Needs update", !!old && old.textContent.includes("Needs update"), old && old.textContent);
   const sendsBefore = pendingSends.length;
   check("sending to it is refused", startSend("dd44", ["/x/a.txt"]) === false && pendingSends.length === sendsBefore);
+
+  // 6. Copy diagnostics puts the report on the clipboard.
+  document.getElementById("set-diag").click();
+  await sleep(100);
+  check("diagnostics copied", typeof window.copied === "string" && window.copied.includes("recent log"), String(window.copied));
   report();
 }
 function report() {

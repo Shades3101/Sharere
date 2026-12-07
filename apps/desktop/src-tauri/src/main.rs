@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod logs;
 mod state;
 mod tray;
 
@@ -36,14 +37,10 @@ fn hand_over_paths(app: &tauri::AppHandle, paths: Vec<String>) {
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "sharere_desktop=info,sharere_core=info".into()),
-        )
-        .init();
-
     let data_dir = std::env::var_os("SHARERE_DATA_DIR").map(Into::into).unwrap_or_else(sharere_core::default_data_dir);
+    // Kept until the app exits, or the last log lines would be lost.
+    let _log_guard = logs::init(&data_dir);
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), os = std::env::consts::OS, "Sharere starting");
 
     let autostart = tauri_plugin_autostart::Builder::new().args([HIDDEN_ARG]);
     #[cfg(target_os = "macos")]
@@ -78,6 +75,8 @@ fn main() {
             commands::cancel,
             commands::reveal,
             commands::copy_text,
+            commands::diagnostics,
+            commands::open_logs,
             commands::open_downloads,
             commands::choose_folder,
             commands::save_settings,

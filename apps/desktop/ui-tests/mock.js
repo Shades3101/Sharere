@@ -22,6 +22,8 @@
       case "startup_status": return window.failStartup ? Promise.reject("data folder in use") : Promise.resolve(true);
       case "retry_start": window.failStartup = false; return Promise.resolve(null);
       case "app_info": return Promise.resolve(info);
+      case "diagnostics": return Promise.resolve("Sharere 0.1.0 on macos\n--- recent log ---\nline");
+      case "copy_text": window.copied = args.text; return Promise.resolve(null);
       case "list_devices": return Promise.resolve(devices);
       case "pending_offers": case "take_pending_paths": return Promise.resolve([]);
       case "send_paths": return new Promise((resolve, reject) => window.pendingSends.push({ args, resolve, reject }));

@@ -185,6 +185,57 @@ pub async fn copy_text(app: AppHandle, text: String) -> R<()> {
     app.clipboard().write_text(text).map_err(err)
 }
 
+/// A plain-text report for troubleshooting: versions, settings, devices
+/// and the end of the log. Shown to the user before they share it.
+#[tauri::command]
+pub async fn diagnostics(app: AppHandle, state: State<'_, AppState>) -> R<String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ =
+        writeln!(out, "Sharere {} on {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+    let s = state.settings();
+    let _ = writeln!(
+        out,
+        "Settings: ask before receiving: {}, visible: {}, open at login: {}",
+        s.ask_before_receiving,
+        s.visible,
+        app.autolaunch().is_enabled().unwrap_or(false)
+    );
+    match state.node().await {
+        Ok(node) => {
+            let _ = writeln!(out, "This device: {} ({})", node.device_name(), node.id());
+            let _ = writeln!(out, "Listening on: {:?}", node.local_addrs());
+            let _ = writeln!(out, "Devices:");
+            for d in node.devices().borrow().values() {
+                let _ = writeln!(
+                    out,
+                    "  {} ({}, Sharere {}) {} {}{} {:?}",
+                    d.name,
+                    d.os,
+                    if d.version.is_empty() { "?" } else { &d.version },
+                    if d.paired { "paired" } else { "not paired" },
+                    if d.online { "online" } else { "offline" },
+                    if d.compatible { "" } else { " NEEDS UPDATE" },
+                    d.addrs
+                );
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(out, "Not running: {e}");
+        }
+    }
+    let _ = writeln!(out, "\n--- recent log ---");
+    out.push_str(&crate::logs::recent(&state.data_dir));
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn open_logs(app: AppHandle, state: State<'_, AppState>) -> R<()> {
+    let dir = crate::logs::dir(&state.data_dir);
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    app.opener().open_path(dir.to_string_lossy(), None::<&str>).map_err(err)
+}
+
 #[tauri::command]
 pub async fn open_downloads(app: AppHandle, state: State<'_, AppState>) -> R<()> {
     let dir = state.settings().download_dir;

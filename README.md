@@ -48,6 +48,9 @@ command-line tool); use `--data-dir` to run a separate test identity.
   network type (home, work and public) when it has administrator rights.
   Otherwise, allow Sharere when Windows asks, and tick *Public networks* too
   if you use it on public Wi-Fi. This is safe: only paired devices can send.
+- Still stuck? *Settings › Copy diagnostics* copies a report (versions,
+  devices, recent log) to paste wherever you're getting help. The log files
+  themselves are under *Settings › Open logs folder*.
 - Once two laptops are paired, Sharere remembers where it last saw the other
   one and tries that address directly. Paired devices can still be found on
   networks that block discovery.

@@ -24,7 +24,11 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tracing-appender.workspace = true
 
 # Linux tray via StatusNotifierItem (works on GNOME with the AppIndicator extension, KDE, etc.)
 [target.'cfg(target_os = "linux")'.dependencies]
 tauri = { version = "=2.13.0", features = ["tray-icon", "image-png", "linux-ksni"] }
+
+[dev-dependencies]
+tempfile = "3"

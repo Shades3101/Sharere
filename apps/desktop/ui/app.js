@@ -724,6 +724,13 @@ function wireUi() {
 
   $("settings-form").addEventListener("submit", saveSettings);
   $("set-cancel").addEventListener("click", () => $("settings-dialog").close());
+  $("set-diag").addEventListener("click", async () => {
+    try {
+      await invoke("copy_text", { text: await invoke("diagnostics") });
+      toast("Diagnostics copied. They include device names and network addresses, so share them only with someone helping you.");
+    } catch (e) { toast(`Couldn't copy diagnostics: ${errText(e)}`, "error"); }
+  });
+  $("set-logs").addEventListener("click", () => invoke("open_logs").catch((e) => toast(errText(e), "error")));
   $("set-quit").addEventListener("click", async () => {
     if (await ask("Quit Sharere?", "Your devices won't be able to send you files until you open it again.", "Quit")) invoke("quit");
   });

@@ -13,6 +13,8 @@ All notable changes to Sharere are recorded here. The format follows
   shows **Needs update** (window) or a note (`sharere-cli devices`), and
   sending to it explains which side to update instead of failing.
   Compatible with 0.1.0 in both directions.
+- Log file in the data folder (`logs/`, one file per day, last 7 kept), and
+  **Copy diagnostics** / **Open logs folder** in Settings.
 - Roadmap (`docs/ROADMAP.md`) and this changelog.
 
 ### Fixed

@@ -46,6 +46,8 @@ jobs:
         env:
           CI: "true"
         run: cargo tauri build --bundles ${{ matrix.bundles }}
+      - name: Command-line tool
+        run: cargo build --release -p sharere-cli
       - uses: actions/upload-artifact@v7
         with:
           name: sharere-${{ matrix.name }}
@@ -55,3 +57,5 @@ jobs:
             target/release/bundle/dmg/*.dmg
             target/release/bundle/deb/*.deb
             target/release/bundle/appimage/*.AppImage
+            target/release/sharere-cli
+            target/release/sharere-cli.exe

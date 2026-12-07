@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod journal;
 mod logs;
 mod state;
 mod tray;
@@ -9,7 +10,7 @@ mod update;
 
 use std::path::Path;
 
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager};
 
 use crate::state::{show_window, start_node, AppState};
 
@@ -67,6 +68,8 @@ fn main() {
             commands::list_devices,
             commands::pending_offers,
             commands::take_pending_paths,
+            commands::take_pending_sends,
+            commands::journal,
             commands::pair,
             commands::confirm_pair,
             commands::forget,
@@ -92,10 +95,9 @@ fn main() {
             debug_assert!(commands::managed(&handle));
             tray::create(&handle)?;
             let args: Vec<String> = std::env::args().collect();
-            if args.iter().any(|a| a == HIDDEN_ARG) {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.hide();
-                }
+            // Started at login: stay in the tray without creating the window.
+            if !args.iter().any(|a| a == HIDDEN_ARG) {
+                show_window(&handle);
             }
             let cwd = std::env::current_dir().unwrap_or_default();
             hand_over_paths(&handle, path_args(&args, &cwd));
@@ -106,22 +108,17 @@ fn main() {
             });
             Ok(())
         })
-        // Closing the window keeps Sharere running in the tray.
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
-            }
-        })
         .build(tauri::generate_context!())
         .expect("error while starting Sharere");
 
-    app.run(|_app, _event| {
+    app.run(|_app, event| match event {
+        // Closing the window destroys it, but Sharere keeps running in the
+        // tray. (Quit and updates exit with a code, which is let through.)
+        tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         // macOS: clicking the Dock icon (or opening the app again) brings
-        // the hidden window back.
+        // the window back.
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen { .. } = _event {
-            show_window(_app);
-        }
+        tauri::RunEvent::Reopen { .. } => show_window(_app),
+        _ => {}
     });
 }

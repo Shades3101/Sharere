@@ -70,6 +70,23 @@ pub async fn pending_offers(state: State<'_, AppState>) -> R<Vec<TransferInfo>> 
     Ok(state.node().await?.pending_offers())
 }
 
+/// What a newly opened window replays: recent transfers, open pairing
+/// requests, received texts.
+#[tauri::command]
+pub fn journal(state: State<'_, AppState>) -> Vec<crate::journal::Entry> {
+    state.journal.lock().unwrap().replay()
+}
+
+/// Files picked in the tray's "Send files to ▸" for the window to send.
+#[tauri::command]
+pub fn take_pending_sends(state: State<'_, AppState>) -> Vec<serde_json::Value> {
+    state
+        .take_pending_sends()
+        .into_iter()
+        .map(|(device, paths)| serde_json::json!({ "device": device, "paths": paths }))
+        .collect()
+}
+
 /// Files the app was opened with, if the window hasn't taken them yet.
 #[tauri::command]
 pub fn take_pending_paths(state: State<'_, AppState>) -> Vec<String> {
@@ -107,6 +124,7 @@ pub async fn send_paths(
     let node = state.node().await?;
     let to = device_id(&id)?;
     let tid = transfer_id(&transfer)?;
+    state.journal.lock().unwrap().record_send(&transfer, &id, &paths);
     let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     // Registered before the files are scanned, so Cancel works right away.
     let report = |skipped: &[Skipped]| {

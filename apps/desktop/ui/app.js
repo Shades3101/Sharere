@@ -647,7 +647,7 @@ function onEvent(ev) {
 function onText({ id, from, text, copied }) {
   const t = state.transfers.get(id);
   if (t) { t.copied = copied; renderTransfers(); }
-  if (copied) return toast(`Text from ${from} copied to your clipboard`);
+  if (copied) return state.replaying ? undefined : toast(`Text from ${from} copied to your clipboard`);
   // Couldn't copy it automatically: show it so it isn't lost, keeping any
   // earlier text that is still on screen.
   const dlg = $("text-dialog");
@@ -842,10 +842,38 @@ async function saveName(e) {
   }
 }
 
+/**
+ * The window is destroyed when it's closed (to free its memory) and created
+ * again when opened: rebuild the transfer list and open questions from what
+ * the app recorded meanwhile. Once per window.
+ */
+let replayed = false;
+async function replayJournal() {
+  if (replayed) return;
+  replayed = true;
+  const entries = await invoke("journal").catch(() => []);
+  state.replaying = true;
+  try {
+    for (const { channel, payload } of entries) {
+      if (channel === "send") state.sendPaths.set(payload.id, { device: payload.device, paths: payload.paths });
+      else if (channel === "text") onText(payload);
+      else onEvent(payload);
+    }
+  } finally {
+    state.replaying = false;
+  }
+}
+
+/** Files picked in the tray's "Send files to ▸". */
+async function takePendingSends() {
+  for (const s of await invoke("take_pending_sends").catch(() => [])) startSend(s.device, s.paths);
+}
+
 let updatesScheduled = false;
 async function loadState() {
   await refreshInfo();
   askForName();
+  await replayJournal();
   if (!updatesScheduled) {
     updatesScheduled = true;
     setTimeout(() => checkUpdate(), 5000);
@@ -855,6 +883,7 @@ async function loadState() {
   renderDevices();
   for (const t of await invoke("pending_offers").catch(() => [])) queueIncoming(t);
   await takePendingPaths();
+  await takePendingSends();
 }
 
 async function init() {
@@ -863,7 +892,7 @@ async function init() {
   await listen("sharere://devices", (e) => { state.devices = e.payload; renderDevices(); });
   await listen("sharere://text", (e) => onText(e.payload));
   await listen("sharere://skipped", (e) => onSkipped(e.payload));
-  await listen("sharere://send-to", (e) => startSend(e.payload.device, e.payload.paths));
+  await listen("sharere://send-to", () => takePendingSends());
   await listen("sharere://send-request", () => takePendingPaths());
   await listen("sharere://fatal", (e) => showFatal(e.payload));
   await listen("sharere://restarted", onRestarted);

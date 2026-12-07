@@ -25,6 +25,17 @@
       case "app_info": return Promise.resolve(info);
       case "diagnostics": return Promise.resolve("Sharere 0.1.0 on macos\n--- recent log ---\nline");
       case "copy_text": window.copied = args.text; return Promise.resolve(null);
+      case "journal": return Promise.resolve(location.hash === "#reopen" ? [
+        { channel: "event", payload: { type: "started", transfer: { id: "r1", direction: "receive", peer: "aa11", peer_name: "Work PC", files: 1, folders: 0, total_bytes: 10, names: ["photo.jpg"], has_text: false } } },
+        { channel: "event", payload: { type: "completed", id: "r1", saved_to: ["/x/photo.jpg"] } },
+        { channel: "send", payload: { id: "s1", device: "aa11", paths: ["/x/report.pdf"] } },
+        { channel: "event", payload: { type: "started", transfer: { id: "s1", direction: "send", peer: "aa11", peer_name: "Work PC", files: 1, folders: 0, total_bytes: 100, names: ["report.pdf"], has_text: false } } },
+        { channel: "event", payload: { type: "progress", id: "s1", done: 40, total: 100 } },
+        { channel: "event", payload: { type: "failed", id: "s1", error: "connection lost" } },
+        { channel: "text", payload: { id: "t9", from: "Work PC", text: "old text", copied: true } },
+        { channel: "event", payload: { type: "pair_code", pair_id: "p9", peer: "cc33", peer_name: "Other Mac", code: "654321" } },
+      ] : []);
+      case "take_pending_sends": return Promise.resolve([]);
       case "check_update": return Promise.resolve(window.offerUpdate ? { version: "9.9.9", notes: "Newer" } : null);
       case "install_update": return new Promise(() => {}); // the real one restarts the app
       case "save_settings": info.settings = { ...args.settings, name_confirmed: true }; return Promise.resolve(null);

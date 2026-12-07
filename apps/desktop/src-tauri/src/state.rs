@@ -17,6 +17,11 @@ pub struct AppState {
     /// Files handed to the app at launch ("Open with Sharere"), kept until
     /// the window asks for them.
     pending_paths: Mutex<Vec<String>>,
+    /// Files picked in the tray's "Send files to ▸", until the window takes
+    /// them: (device id, paths).
+    pending_sends: Mutex<Vec<(String, Vec<String>)>>,
+    /// What a newly opened window replays (see [`crate::journal`]).
+    pub journal: Mutex<crate::journal::Journal>,
     forwarders: Mutex<Vec<JoinHandle<()>>>,
     restart: tokio::sync::Mutex<()>,
 }
@@ -28,6 +33,8 @@ impl AppState {
             node: tokio::sync::RwLock::new(None),
             start_error: Mutex::new(None),
             pending_paths: Mutex::new(Vec::new()),
+            pending_sends: Mutex::new(Vec::new()),
+            journal: Mutex::new(crate::journal::Journal::default()),
             forwarders: Mutex::new(Vec::new()),
             restart: tokio::sync::Mutex::new(()),
         }
@@ -57,6 +64,14 @@ impl AppState {
 
     pub fn take_pending_paths(&self) -> Vec<String> {
         std::mem::take(&mut *self.pending_paths.lock().unwrap())
+    }
+
+    pub fn add_pending_send(&self, device: String, paths: Vec<String>) {
+        self.pending_sends.lock().unwrap().push((device, paths));
+    }
+
+    pub fn take_pending_sends(&self) -> Vec<(String, Vec<String>)> {
+        std::mem::take(&mut *self.pending_sends.lock().unwrap())
     }
 }
 
@@ -126,12 +141,30 @@ pub async fn apply_settings(app: &AppHandle, new: &Settings, old: &Settings) -> 
     Ok(())
 }
 
+/// Shows the window, creating it if it was closed. (Closing destroys it:
+/// the web view is most of the app's memory, and Sharere spends most of its
+/// time in the tray. A new window rebuilds itself from the journal.)
 pub fn show_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-    }
+    let w = match app.get_webview_window("main") {
+        Some(w) => w,
+        None => {
+            let built = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|c| c.label == "main")
+                .map(|c| tauri::WebviewWindowBuilder::from_config(app, c).and_then(|b| b.build()));
+            match built {
+                Some(Ok(w)) => w,
+                Some(Err(e)) => return tracing::error!("couldn't open the window: {e}"),
+                None => return tracing::error!("no window in the configuration"),
+            }
+        }
+    };
+    let _ = w.unminimize();
+    let _ = w.show();
+    let _ = w.set_focus();
 }
 
 /// Text shown in an OS notification. Some Linux notification servers
@@ -197,13 +230,12 @@ async fn forward_events(app: AppHandle, node: Node) {
                 let copied = app.clipboard().write_text(text.clone()).is_ok();
                 let body = if copied { "Copied to your clipboard" } else { "Open Sharere to see it" };
                 notify(&app, &format!("Text from {from_name}"), body);
+                let payload = serde_json::json!({ "id": id, "from": from_name, "text": text, "copied": copied });
+                app.state::<AppState>().journal.lock().unwrap().record_text(id, payload.clone());
                 if !copied {
                     show_window(&app);
                 }
-                let _ = app.emit(
-                    "sharere://text",
-                    serde_json::json!({ "id": id, "from": from_name, "text": text, "copied": copied }),
-                );
+                let _ = app.emit("sharere://text", payload);
             }
             Event::Failed { id, error } => {
                 if let Some(t) = transfers.remove(id) {
@@ -217,6 +249,7 @@ async fn forward_events(app: AppHandle, node: Node) {
             }
             _ => {}
         }
+        app.state::<AppState>().journal.lock().unwrap().record(&ev);
         let _ = app.emit("sharere://event", &ev);
     }
 }

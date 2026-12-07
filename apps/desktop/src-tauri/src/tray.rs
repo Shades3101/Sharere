@@ -88,8 +88,11 @@ fn on_menu(app: &AppHandle, id: &str) {
                         .map(|p| p.to_string_lossy().into_owned())
                         .collect();
                     if !paths.is_empty() {
+                        // Queued: a window that is just being created picks
+                        // them up when it loads.
+                        app.state::<AppState>().add_pending_send(device, paths);
                         show_window(&app);
-                        let _ = app.emit("sharere://send-to", serde_json::json!({ "device": device, "paths": paths }));
+                        let _ = app.emit("sharere://send-to", ());
                     }
                 });
             }

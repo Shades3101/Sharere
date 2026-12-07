@@ -7,6 +7,18 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Much less background network traffic. Devices publish a short tag of
+  their name and version in their network announcement and say hello again
+  only when it changes, instead of every minute (each hello costs about
+  40 KB). Devices that don't answer are retried after 15 s, 30 s, 1 min,
+  then every 2 min instead of every 15 s. Network announcements are asked
+  for every 3 s instead of every 0.7 s.
+- Less memory while Sharere sits in the tray: the window is closed for real
+  (not hidden) and is only created when opened, and not at all when Sharere
+  starts at login. Started at login it now uses about 40 MB instead of about
+  100 MB on macOS. Reopened windows show what happened meanwhile.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

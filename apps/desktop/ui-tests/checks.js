@@ -21,6 +21,23 @@ async function run() {
     return report();
   }
 
+  if (location.hash === "#reopen") {
+    // A window opened again rebuilds what happened while it was closed.
+    const r1 = state.transfers.get("r1"), s1 = state.transfers.get("s1");
+    check("finished transfer is listed", r1 && r1.status === "done", r1 && r1.status);
+    check("failed send keeps its progress and error", s1 && s1.status === "failed" && s1.done === 40 && s1.message === "connection lost");
+    const retry = [...rowOf("s1").actions.querySelectorAll("button")].find((b) => b.textContent === "Try again");
+    check("failed send can be tried again", !!retry);
+    retry.click();
+    await sleep(50);
+    const again = pendingSends.at(-1);
+    check("Try again resends the same files", again && again.args.paths[0] === "/x/report.pdf" && again.args.transfer === "s1", JSON.stringify(again && again.args));
+    check("open pairing request is shown", document.getElementById("pair-dialog").open && document.getElementById("pair-dialog").textContent.includes("654 321"));
+    check("old texts don't pop up again", !document.querySelector(".toast") || !document.querySelector(".toast").textContent.includes("old text"));
+    await loadState();
+    check("replayed only once", [...state.transfers.keys()].filter((k) => k === "r1").length === 1 && count("journal") === 1);
+    return report();
+  }
   if (location.hash === "#welcome") {
     const dlg = document.getElementById("name-dialog");
     check("first launch asks for a name", dlg.open && document.getElementById("name-input").value === "Me");

@@ -1076,6 +1076,15 @@ async fn incompatible_device_is_flagged_and_send_explains() {
     c.announced_protocols = vec!["sharere/pair/1".into(), "sharere/send/99".into()];
     let b = Node::start(c).await.unwrap();
     pair_up(&a.node, &b).await;
+    // Flagged once its hello has been read. (Before that, the send would try
+    // to connect, and a device that really lacks the protocol answers "no
+    // common protocol": see `unknown_protocol_is_reported_clearly`. This
+    // stand-in still speaks it, so the check must come from the hello.)
+    let mut devices = a.node.devices();
+    tokio::time::timeout(T, devices.wait_for(|m| m.get(&b.id()).is_some_and(|d| d.online && !d.compatible)))
+        .await
+        .expect("the device is flagged as needing an update")
+        .unwrap();
 
     let src = tempfile::tempdir().unwrap();
     write(&src.path().join("f.txt"), b"hello");
@@ -1085,7 +1094,6 @@ async fn incompatible_device_is_flagged_and_send_explains() {
         .expect_err("the send must be refused");
     let msg = format!("{err:#}");
     assert!(msg.contains("Update Sharere"), "{msg}");
-    assert!(!a.node.devices().borrow()[&b.id()].compatible);
     assert!(!dir.path().join("dl/f.txt").exists());
 
     // A device on the same protocol stays compatible.

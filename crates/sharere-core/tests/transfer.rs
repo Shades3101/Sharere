@@ -1062,3 +1062,46 @@ async fn busy_saved_port_is_replaced_at_once() {
     assert_ne!(port, taken);
     assert_eq!(std::fs::read_to_string(data.join("port")).unwrap(), port.to_string());
 }
+
+/// A paired device whose Sharere speaks another transfer protocol is shown
+/// as needing an update, and sending to it says so instead of failing
+/// halfway or with a network error.
+#[tokio::test]
+async fn incompatible_device_is_flagged_and_send_explains() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = NodeConfig::new(dir.path().join("data"));
+    c.device_name = "Future".into();
+    c.download_dir = dir.path().join("dl");
+    c.announced_protocols = vec!["sharere/pair/1".into(), "sharere/send/99".into()];
+    let b = Node::start(c).await.unwrap();
+    pair_up(&a.node, &b).await;
+
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("f.txt"), b"hello");
+    let err = tokio::time::timeout(T, a.node.send_paths(b.id(), &[src.path().join("f.txt")]))
+        .await
+        .unwrap()
+        .expect_err("the send must be refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("Update Sharere"), "{msg}");
+    assert!(!a.node.devices().borrow()[&b.id()].compatible);
+    assert!(!dir.path().join("dl/f.txt").exists());
+
+    // A device on the same protocol stays compatible.
+    let c = peer("C", AcceptMode::Auto).await;
+    pair_up(&a.node, &c.node).await;
+    tokio::time::timeout(T, a.node.wait_until_nearby(c.node.id())).await.unwrap();
+    assert!(a.node.devices().borrow()[&c.node.id()].compatible);
+}
+
+/// What connecting with a protocol the other side doesn't speak looks like.
+#[tokio::test]
+async fn unknown_protocol_is_reported_clearly() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    link(&a.node, &b.node);
+    let err = wire::connect(a.node.endpoint(), a.node.addr_for(b.node.id()), b"sharere/send/99").await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.starts_with(wire::OTHER_VERSION), "{msg}");
+}

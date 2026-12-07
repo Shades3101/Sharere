@@ -8,7 +8,16 @@ All notable changes to Sharere are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- Version check between devices: each device's greeting now lists the
+  protocols it speaks. A device whose Sharere can't receive from this one
+  shows **Needs update** (window) or a note (`sharere-cli devices`), and
+  sending to it explains which side to update instead of failing.
+  Compatible with 0.1.0 in both directions.
 - Roadmap (`docs/ROADMAP.md`) and this changelog.
+
+### Fixed
+- Connecting to a device on an incompatible Sharere said "couldn't reach the
+  device… same Wi-Fi"; it now says the versions don't match.
 
 ## [0.1.0] - 2026-12-07
 

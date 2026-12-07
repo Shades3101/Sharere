@@ -36,6 +36,15 @@ pub async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<Op
 /// chunks, so memory grows only as data actually arrives — announcing a
 /// huge length costs a peer nothing on our side.
 pub async fn read_frame_max<T: DeserializeOwned>(recv: &mut RecvStream, max: usize) -> Result<Option<T>> {
+    match read_bytes_max(recv, max).await? {
+        Some(buf) => Ok(Some(postcard::from_bytes(&buf).context("decoding message")?)),
+        None => Ok(None),
+    }
+}
+
+/// Reads one frame's raw bytes, for messages decoded by hand (e.g. to accept
+/// an older layout). `Ok(None)` if the stream ended cleanly first.
+pub async fn read_bytes_max(recv: &mut RecvStream, max: usize) -> Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     match recv.read_exact(&mut len).await {
         Ok(()) => {}
@@ -55,8 +64,7 @@ pub async fn read_frame_max<T: DeserializeOwned>(recv: &mut RecvStream, max: usi
             .context("peer closed the stream in the middle of a message")?;
         buf.extend_from_slice(&chunk);
     }
-    let msg = postcard::from_bytes(&buf).context("decoding message")?;
-    Ok(Some(msg))
+    Ok(Some(buf))
 }
 
 /// Reads one frame and fails if the stream ended instead.
@@ -82,10 +90,26 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub async fn connect(endpoint: &Endpoint, addr: EndpointAddr, alpn: &[u8]) -> Result<Connection> {
     match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(addr, alpn)).await {
         Ok(Ok(conn)) => Ok(conn),
+        Ok(Err(e)) if no_common_protocol(&e) => Err(anyhow::Error::new(e).context(OTHER_VERSION)),
         Ok(Err(e)) => Err(anyhow::Error::new(e).context(UNREACHABLE)),
         Err(_) => bail!(UNREACHABLE),
     }
 }
+
+/// TLS alert 120 (`no_application_protocol`): the device answered but
+/// speaks none of the protocols asked for, i.e. another Sharere version.
+fn no_common_protocol(e: &iroh::endpoint::ConnectError) -> bool {
+    use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError, TransportErrorCode};
+    let closed = match e {
+        ConnectError::Connecting { source: ConnectingError::ConnectionError { source, .. }, .. } => source,
+        ConnectError::Connection { source, .. } => source,
+        _ => return false,
+    };
+    matches!(closed, ConnectionError::ConnectionClosed(c) if c.error_code == TransportErrorCode::crypto(120))
+}
+
+pub const OTHER_VERSION: &str =
+    "the other device's Sharere is a different version that can't do this — update Sharere on both devices";
 
 pub const UNREACHABLE: &str =
     "couldn't reach the device — make sure it's turned on, Sharere is open, and both are on the same Wi-Fi";

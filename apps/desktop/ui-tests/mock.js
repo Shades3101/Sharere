@@ -11,6 +11,7 @@
   const devices = [
     { id: "aa11", name: "Work PC", os: "windows", paired: true, online: true, addrs: [], version: "0.1.0" },
     { id: "cc33", name: "Other Mac", os: "macos", paired: false, online: true, addrs: [], version: "0.1.0" },
+    { id: "dd44", name: "Old Laptop", os: "linux", paired: true, online: true, addrs: [], version: "0.0.9", compatible: false },
   ];
   const info = { id: "ff", version: "0.1.0", os: "macos", autostart: false,
     settings: { device_name: "Me", download_dir: "/x", ask_before_receiving: false, visible: true } };

@@ -77,6 +77,13 @@ async function run() {
   check("uncopied text says Received", sub === "Received", sub);
   const body = document.getElementById("text-body").value;
   check("both texts kept", body.includes("first text") && body.includes("second text"), JSON.stringify(body));
+
+  // 5. A paired device whose Sharere can't receive from this version says
+  //    so, and sending to it is refused before anything starts.
+  const old = document.querySelector('.tile[data-id="dd44"]');
+  check("incompatible device says Needs update", !!old && old.textContent.includes("Needs update"), old && old.textContent);
+  const sendsBefore = pendingSends.length;
+  check("sending to it is refused", startSend("dd44", ["/x/a.txt"]) === false && pendingSends.length === sendsBefore);
   report();
 }
 function report() {

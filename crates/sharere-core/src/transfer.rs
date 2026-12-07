@@ -418,6 +418,8 @@ async fn send_once(
     let peer = addr.id;
     let conn = match wire::connect(endpoint, addr, ALPN).await {
         Ok(c) => c,
+        // Another Sharere version: retrying won't help.
+        Err(e) if e.to_string() == wire::OTHER_VERSION => return Err(failed(wire::OTHER_VERSION)),
         // Unreachable on the first try: the device is off or elsewhere —
         // say so right away rather than retrying.
         Err(_) if attempt == 1 => return Err(failed(wire::UNREACHABLE)),

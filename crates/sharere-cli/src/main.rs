@@ -390,11 +390,16 @@ async fn devices(node: &Node, wait: u64) -> Result<()> {
 
 fn device_line(d: &sharere_core::Device) -> String {
     format!(
-        "{} ({}) — {}{}",
+        "{} ({}) — {}{}{}",
         d.name,
         d.os,
         if d.paired { "paired" } else { "not paired" },
-        if d.online { ", online" } else { ", offline" }
+        if d.online { ", online" } else { ", offline" },
+        if d.online && !d.compatible {
+            format!(", Sharere {} can't receive from this version", d.version)
+        } else {
+            String::new()
+        }
     )
 }
 

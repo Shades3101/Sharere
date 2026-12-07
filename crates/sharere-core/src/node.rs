@@ -73,6 +73,11 @@ pub struct NodeConfig {
     /// Announce this device on the LAN and talk to unknown devices. When
     /// off, only already-paired devices are contacted.
     pub advertise: bool,
+    /// Protocols this device says it speaks in its hello. Always
+    /// [`hello::supported_protocols`]; tests change it to act as another
+    /// version.
+    #[doc(hidden)]
+    pub announced_protocols: Vec<String>,
 }
 
 /// What to do with incoming transfers from paired devices. (Devices that
@@ -95,6 +100,7 @@ impl NodeConfig {
             download_dir: default_download_dir(),
             accept_mode: AcceptMode::Auto,
             advertise: true,
+            announced_protocols: hello::supported_protocols(),
         }
     }
 }
@@ -134,6 +140,9 @@ pub struct Device {
     pub addrs: Vec<SocketAddr>,
     pub paired: bool,
     pub online: bool,
+    /// False when the device's Sharere can't receive from this one (a
+    /// different protocol version): one of them needs an update.
+    pub compatible: bool,
 }
 
 pub type DeviceMap = BTreeMap<EndpointId, Device>;
@@ -144,6 +153,8 @@ struct Nearby {
     name: String,
     os: String,
     version: String,
+    /// Whether it can receive transfers from this build.
+    can_receive: bool,
     /// Addresses it announced (or that were probed).
     addrs: Vec<SocketAddr>,
     /// The address its last hello actually came from: the only one saved.
@@ -551,6 +562,11 @@ impl Node {
             _ = self.wait_until_nearby(to) => {}
             _ = cancel.wait() => return Err(self.cancelled_before_start(id)),
         }
+        let theirs = self.inner.nearby_tx.borrow().get(&to).filter(|n| !n.can_receive).map(|n| n.version.clone());
+        if let Some(theirs) = theirs {
+            self.inner.shared.end(&id);
+            return Err(TransferError::Failed(update_needed(&dev.name, &theirs)).into());
+        }
         let node = self.clone();
         let res = transfer::send(
             self.endpoint(),
@@ -668,7 +684,8 @@ impl Node {
                     warn!("updating paired device: {e:#}");
                 }
                 self.inner.nearby_tx.send_if_modified(|m| {
-                    let new = Nearby { name: h.name, os: h.os, version: h.version, addrs, proven, probed };
+                    let can_receive = h.can_receive();
+                    let new = Nearby { name: h.name, os: h.os, version: h.version, can_receive, addrs, proven, probed };
                     if m.get(&id) == Some(&new) {
                         false
                     } else {
@@ -837,6 +854,7 @@ impl Node {
                     addrs: n.map(|n| n.addrs.clone()).unwrap_or(p.last_addrs),
                     paired: true,
                     online: n.is_some(),
+                    compatible: n.is_none_or(|n| n.can_receive),
                 },
             );
         }
@@ -849,6 +867,7 @@ impl Node {
                 addrs: n.addrs,
                 paired: false,
                 online: true,
+                compatible: n.can_receive,
             });
         }
         self.inner.devices_tx.send_if_modified(|cur| {
@@ -935,8 +954,44 @@ pub fn parse_id(hex: &str) -> Option<TransferId> {
     Some(out)
 }
 
+/// What to tell the user when `name`, running Sharere `theirs`, can't
+/// receive from this device: whichever side is older needs the update.
+pub fn update_needed(name: &str, theirs: &str) -> String {
+    let ours = env!("CARGO_PKG_VERSION");
+    match (parse_version(theirs), parse_version(ours)) {
+        (Some(t), Some(o)) if t < o => format!(
+            "{name} has an older Sharere ({theirs}) that can't receive from this one ({ours}). Update Sharere on {name}."
+        ),
+        (Some(t), Some(o)) if t > o => format!(
+            "{name} has a newer Sharere ({theirs}) that this one ({ours}) can't send to. Update Sharere on this device."
+        ),
+        _ => format!(
+            "{name} runs Sharere {theirs}, which can't receive from this version ({ours}). Update Sharere on both devices."
+        ),
+    }
+}
+
+/// `major.minor.patch` of a version string (pre-release and build parts ignored).
+fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn update_message_names_the_older_side() {
+        let older = update_needed("Acer", "0.0.1");
+        assert!(older.contains("Update Sharere on Acer"), "{older}");
+        let newer = update_needed("Acer", "99.0.0");
+        assert!(newer.contains("Update Sharere on this device"), "{newer}");
+        let odd = update_needed("Acer", "Unnamed device");
+        assert!(odd.contains("on both devices"), "{odd}");
+        assert_eq!(parse_version("1.2.3-beta.1+abc"), Some((1, 2, 3)));
+        assert!(parse_version("0.10.0") > parse_version("0.9.9"));
+    }
+
     use super::*;
 
     #[test]

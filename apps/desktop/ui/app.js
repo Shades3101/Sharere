@@ -123,6 +123,9 @@ function ask(title, text, okLabel = "OK") {
 
 // ───────────────────────── devices ─────────────────────────
 
+/** Online, but its Sharere can't receive from this one (another version). */
+const needsUpdate = (d) => d.online && d.compatible === false;
+
 function renderDevices() {
   const mine = state.devices.filter((d) => d.paired)
     .sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name));
@@ -131,13 +134,16 @@ function renderDevices() {
   $("my-devices").replaceChildren(...mine.map((d) => h("button", {
     class: `tile ${d.online ? "online" : "offline"}`,
     "data-id": d.id,
-    title: d.online ? `Send to ${d.name}` : `${d.name} is offline`,
+    title: needsUpdate(d) ? `${d.name} has Sharere ${d.version}, which can't receive from this version`
+      : d.online ? `Send to ${d.name}` : `${d.name} is offline`,
     onclick: (e) => openDeviceMenu(d, e.currentTarget),
   },
   h("span", { class: "os", text: osName(d.os) }),
   h("span", { class: "art" }, svg(ICON.laptop)),
   h("span", { class: "name", text: d.name }),
-  h("span", { class: "status" }, h("i", { class: `dot ${d.online ? "on" : ""}` }), d.online ? "Online" : "Offline"))));
+  needsUpdate(d)
+    ? h("span", { class: "status" }, h("i", { class: "dot warn" }), "Needs update")
+    : h("span", { class: "status" }, h("i", { class: `dot ${d.online ? "on" : ""}` }), d.online ? "Online" : "Offline"))));
 
   $("no-devices").hidden = mine.length > 0;
   $("drop-hint").hidden = !mine.some((d) => d.online);
@@ -147,7 +153,7 @@ function renderDevices() {
     h("span", { class: "art" }, svg(ICON.laptop)),
     h("div", { class: "grow" },
       h("div", { class: "title", text: d.name }),
-      h("div", { class: "sub", text: `${osName(d.os)} · not paired` })),
+      h("div", { class: "sub", text: `${osName(d.os)} · not paired${needsUpdate(d) ? ` · Sharere ${d.version}, needs update` : ""}` })),
     h("button", { class: "btn primary small", onclick: () => startPairing(d) }, "Pair"))));
 
   updateHelp();
@@ -227,6 +233,10 @@ function canSendTo(deviceId) {
   const dev = state.devices.find((d) => d.id === deviceId);
   if (!dev || !dev.paired) { toast("Pair with this device first.", "error"); return null; }
   if (!dev.online) { toast(`${dev.name} is offline. Make sure it's on and on the same Wi-Fi.`, "error"); return null; }
+  if (needsUpdate(dev)) {
+    toast(`${dev.name} has Sharere ${dev.version}, which can't receive from this version (${state.info?.version ?? "?"}). Update Sharere on the older device.`, "error");
+    return null;
+  }
   return dev;
 }
 

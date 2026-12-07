@@ -21,6 +21,9 @@ pub struct Settings {
     pub ask_before_receiving: bool,
     /// Be visible to other Sharere devices on this network.
     pub visible: bool,
+    /// The user has seen and kept (or changed) the device name. False on a
+    /// new install and in settings saved by 0.1.0, which then ask once.
+    pub name_confirmed: bool,
 }
 
 impl Default for Settings {
@@ -30,6 +33,7 @@ impl Default for Settings {
             download_dir: default_download_dir(),
             ask_before_receiving: false,
             visible: true,
+            name_confirmed: false,
         }
     }
 }
@@ -83,6 +87,27 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings written by 0.1.0 load unchanged, and the name is asked once.
+    #[test]
+    fn settings_from_0_1_0_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let dl = dir.path().join("Received");
+        let old = format!(
+            r#"{{"device_name":"Work PC","download_dir":{:?},"ask_before_receiving":true,"visible":false}}"#,
+            dl.to_string_lossy()
+        );
+        std::fs::write(dir.path().join(FILE), old).unwrap();
+        let s = Settings::load(dir.path());
+        assert_eq!(s.device_name, "Work PC");
+        assert_eq!(s.download_dir, dl);
+        assert!(s.ask_before_receiving && !s.visible);
+        assert!(!s.name_confirmed);
+
+        let confirmed = Settings { name_confirmed: true, ..s };
+        confirmed.save(dir.path()).unwrap();
+        assert!(Settings::load(dir.path()).name_confirmed);
+    }
 
     #[test]
     fn roundtrip_and_defaults() {

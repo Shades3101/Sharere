@@ -124,6 +124,19 @@
     </div>
   </dialog>
 
+  <!-- First launch: name this device -->
+  <dialog id="name-dialog">
+    <h3>Welcome to Sharere</h3>
+    <form id="name-form" method="dialog">
+      <label class="field">
+        <span>What should your other devices call this one?</span>
+        <input id="name-input" maxlength="64" required>
+      </label>
+      <p class="fine">You can change it later in Settings.</p>
+      <div class="actions"><button type="submit" class="btn primary">Continue</button></div>
+    </form>
+  </dialog>
+
   <!-- Settings -->
   <dialog id="settings-dialog">
     <h3>Settings</h3>

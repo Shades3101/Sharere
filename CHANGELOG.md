@@ -15,11 +15,16 @@ All notable changes to Sharere are recorded here. The format follows
   Compatible with 0.1.0 in both directions.
 - Log file in the data folder (`logs/`, one file per day, last 7 kept), and
   **Copy diagnostics** / **Open logs folder** in Settings.
+- On first launch the app asks what to call this device (once; also for
+  0.1.0 installs that never set a name). The suggested name on macOS is
+  the computer's friendly name, e.g. "Sam's MacBook Pro".
 - Roadmap (`docs/ROADMAP.md`) and this changelog.
 
 ### Fixed
 - Connecting to a device on an incompatible Sharere said "couldn't reach the
   device… same Wi-Fi"; it now says the versions don't match.
+- Restarting right after stopping could briefly find the data folder still
+  "in use".
 
 ## [0.1.0] - 2026-12-07
 

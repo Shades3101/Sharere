@@ -724,6 +724,9 @@ function wireUi() {
 
   $("settings-form").addEventListener("submit", saveSettings);
   $("set-cancel").addEventListener("click", () => $("settings-dialog").close());
+  $("name-form").addEventListener("submit", saveName);
+  // Escape keeps the suggested name rather than leaving it unconfirmed.
+  $("name-dialog").addEventListener("cancel", (e) => { e.preventDefault(); $("name-form").requestSubmit(); });
   $("set-diag").addEventListener("click", async () => {
     try {
       await invoke("copy_text", { text: await invoke("diagnostics") });
@@ -768,8 +771,32 @@ async function retryStart() {
   }
 }
 
+/** Asks for this device's name once, on first launch. */
+let askedForName = false;
+function askForName() {
+  if (askedForName || state.info?.settings?.name_confirmed !== false) return;
+  askedForName = true;
+  $("name-input").value = state.info.settings.device_name;
+  $("name-dialog").showModal();
+  $("name-input").select();
+}
+
+async function saveName(e) {
+  e.preventDefault();
+  const name = $("name-input").value.trim();
+  if (!name) return;
+  try {
+    await invoke("save_settings", { settings: { ...state.info.settings, device_name: name } });
+    $("name-dialog").close();
+    await refreshInfo();
+  } catch (err) {
+    toast(errText(err), "error");
+  }
+}
+
 async function loadState() {
   await refreshInfo();
+  askForName();
   state.devices = await invoke("list_devices");
   renderDevices();
   for (const t of await invoke("pending_offers").catch(() => [])) queueIncoming(t);

@@ -21,6 +21,20 @@ async function run() {
     return report();
   }
 
+  if (location.hash === "#welcome") {
+    const dlg = document.getElementById("name-dialog");
+    check("first launch asks for a name", dlg.open && document.getElementById("name-input").value === "Me");
+    document.getElementById("name-input").value = "  Kitchen laptop ";
+    document.getElementById("name-form").requestSubmit();
+    await sleep(200);
+    const saved = calls.filter(([c]) => c === "save_settings").map(([, a]) => a.settings.device_name);
+    check("the chosen name is saved", saved.length === 1 && saved[0] === "Kitchen laptop" && !dlg.open, JSON.stringify(saved));
+    await loadState();
+    check("it isn't asked again", !dlg.open && count("save_settings") === 1);
+    return report();
+  }
+  check("no name question once confirmed", !document.getElementById("name-dialog").open);
+
   // 1. A late failure from an older attempt doesn't mark the retry failed.
   startSend("aa11", ["/x/big.bin"]);
   const id = pendingSends[0].args.transfer;

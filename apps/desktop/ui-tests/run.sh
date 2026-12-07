@@ -21,7 +21,7 @@ fi
 [ -n "$chrome" ] || { echo "Chrome not found (set CHROME=...)"; exit 2; }
 
 fail=0
-for scenario in "" "#fatal"; do
+for scenario in "" "#fatal" "#welcome"; do
   result=$("$chrome" --headless=new --disable-gpu --no-first-run --no-sandbox --user-data-dir="$out/profile" \
       --virtual-time-budget=8000 --dump-dom "file://$out/index.html$scenario" 2>/dev/null |
     python3 -c 'import sys, re, html

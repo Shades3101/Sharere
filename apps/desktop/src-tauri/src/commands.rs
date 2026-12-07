@@ -254,8 +254,10 @@ pub async fn choose_folder(app: AppHandle) -> R<Option<String>> {
 }
 
 #[tauri::command]
-pub async fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Settings) -> R<()> {
+pub async fn save_settings(app: AppHandle, state: State<'_, AppState>, mut settings: Settings) -> R<()> {
     settings.validate().map_err(err)?;
+    // Saved from the window, so the user has seen the name.
+    settings.name_confirmed = true;
     let old = state.settings();
     if settings == old {
         return Ok(());

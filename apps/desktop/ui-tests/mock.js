@@ -14,7 +14,8 @@
     { id: "dd44", name: "Old Laptop", os: "linux", paired: true, online: true, addrs: [], version: "0.0.9", compatible: false },
   ];
   const info = { id: "ff", version: "0.1.0", os: "macos", autostart: false,
-    settings: { device_name: "Me", download_dir: "/x", ask_before_receiving: false, visible: true } };
+    settings: { device_name: "Me", download_dir: "/x", ask_before_receiving: false, visible: true,
+      name_confirmed: location.hash !== "#welcome" } };
   window.emit = (name, payload) => (handlers[name] || []).forEach((h) => h({ payload }));
   const invoke = (cmd, args) => {
     window.calls.push([cmd, args]);
@@ -24,6 +25,7 @@
       case "app_info": return Promise.resolve(info);
       case "diagnostics": return Promise.resolve("Sharere 0.1.0 on macos\n--- recent log ---\nline");
       case "copy_text": window.copied = args.text; return Promise.resolve(null);
+      case "save_settings": info.settings = { ...args.settings, name_confirmed: true }; return Promise.resolve(null);
       case "list_devices": return Promise.resolve(devices);
       case "pending_offers": case "take_pending_paths": return Promise.resolve([]);
       case "send_paths": return new Promise((resolve, reject) => window.pendingSends.push({ args, resolve, reject }));

@@ -121,6 +121,20 @@ pub fn default_download_dir() -> PathBuf {
 }
 
 pub fn default_device_name() -> String {
+    // macOS has a friendly name ("Sam's MacBook Pro") next to the host
+    // name ("Sams-MacBook-Pro").
+    #[cfg(target_os = "macos")]
+    if let Some(name) = std::process::Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return name;
+    }
     hostname::get()
         .ok()
         .and_then(|h| h.into_string().ok())
@@ -617,8 +631,12 @@ impl Node {
         // between retries) hold copies of this node: stop them. This comes
         // after closing the connections, so receivers keep partial data.
         self.inner.shared.stop_sends();
-        // Free the data folder for whoever runs next.
-        self.inner.lock.lock().unwrap().take();
+        // Free the data folder for whoever runs next. Unlocked explicitly:
+        // closing alone would keep it locked while a program this process
+        // is starting still holds a copy of the file (between fork and exec).
+        if let Some(f) = self.inner.lock.lock().unwrap().take() {
+            let _ = f.unlock();
+        }
     }
 
     // ── device discovery ──

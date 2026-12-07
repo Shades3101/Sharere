@@ -34,6 +34,11 @@ use crate::{
 
 /// mDNS service name: only Sharere devices answer on `_sharere._udp.local`.
 pub const MDNS_SERVICE: &str = "sharere";
+/// How often devices ask the network who's there. The library's default
+/// (0.7 s) is meant for interactive apps; every 3 s still shows a new
+/// device within a few seconds, a closed one disappears after about 10 s,
+/// and it sends about 4 times fewer mDNS packets.
+const MDNS_CADENCE: Duration = Duration::from_secs(3);
 /// How often paired devices that mDNS can't see are probed directly.
 const PROBE_INTERVAL: Duration = Duration::from_secs(15);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(4);
@@ -46,9 +51,11 @@ const MAX_UNPAIRED_NEARBY: usize = 64;
 const MAX_PENDING_GREETS: usize = 32;
 /// Announced-but-silent devices remembered for a retry.
 const MAX_UNANSWERED: usize = 256;
-/// Every this many probe rounds, known devices are greeted again so a
-/// changed name or version shows up.
-const REFRESH_EVERY: u32 = 4;
+/// Devices only reachable by probing (mDNS blocked) are re-checked every
+/// this many probe rounds.
+const RECHECK_EVERY: u32 = 4;
+/// Longest gap between tries for a device that doesn't answer.
+const MAX_RETRY_GAP: Duration = Duration::from_secs(120);
 /// Minimum time between hellos to the same known device.
 const REGREET_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a send waits for a device to show up before connecting anyway.
@@ -171,6 +178,9 @@ struct Nearby {
     can_receive: bool,
     /// Addresses it announced (or that were probed).
     addrs: Vec<SocketAddr>,
+    /// Its info tag (see [`info_tag`]) when the hello was made: a changed
+    /// tag means a changed name, version or protocols, so say hello again.
+    tag: Option<String>,
     /// The address its last hello actually came from: the only one saved.
     proven: Vec<SocketAddr>,
     /// Found by direct probe (not mDNS): re-checked every probe cycle.
@@ -197,6 +207,8 @@ struct Inner {
     /// Devices mDNS announced but that didn't answer yet: retried by the
     /// probe loop until they do, or mDNS says they're gone.
     unanswered: Mutex<HashMap<EndpointId, Vec<SocketAddr>>>,
+    /// Devices that didn't answer: when to try next, and the current gap.
+    retry_at: Mutex<HashMap<EndpointId, (Instant, Duration)>>,
     greet_slots: Semaphore,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Held while the node runs: one node per data folder.
@@ -275,6 +287,7 @@ impl Node {
                 // Phase 1 is LAN-only: no relays, no gateway probing.
                 .relay_mode(RelayMode::Disabled)
                 .portmapper_config(PortmapperConfig::Disabled)
+                .user_data_for_address_lookup(info_tag(&config.device_name, &config.announced_protocols))
                 .transport_config(transport.clone());
             if port != 0 {
                 // IPv6 is optional: some machines have it switched off.
@@ -329,6 +342,7 @@ impl Node {
         let mdns = MdnsAddressLookup::builder()
             .service_name(MDNS_SERVICE)
             .advertise(config.advertise)
+            .discovery_cadence(MDNS_CADENCE)
             .build(endpoint.id())
             .context("starting LAN discovery (mDNS)")?;
         lookup.add(mdns.clone());
@@ -360,6 +374,7 @@ impl Node {
                 hello_inflight: Mutex::new(HashSet::new()),
                 last_greet: Mutex::new(HashMap::new()),
                 unanswered: Mutex::new(HashMap::new()),
+                retry_at: Mutex::new(HashMap::new()),
                 greet_slots: Semaphore::new(MAX_CONCURRENT_GREETS),
                 tasks: Mutex::new(Vec::new()),
                 lock: Mutex::new(Some(lock)),
@@ -401,6 +416,10 @@ impl Node {
 
     /// Applies name, download folder and accept mode without a restart.
     pub fn update_settings(&self, device_name: String, download_dir: PathBuf, accept_mode: AcceptMode) {
+        // Other devices see the new tag in the next announcement and ask
+        // for the new name.
+        self.endpoint()
+            .set_user_data_for_address_lookup(Some(info_tag(&device_name, &self.config().announced_protocols)));
         self.inner.shared.set_live(Live { device_name, download_dir, accept_mode });
     }
 
@@ -656,7 +675,7 @@ impl Node {
 
     /// Says hello to a device (proving who it is) and records it as nearby
     /// with the addresses that worked.
-    async fn greet(&self, id: EndpointId, addrs: Vec<SocketAddr>, probed: bool) -> bool {
+    async fn greet(&self, id: EndpointId, addrs: Vec<SocketAddr>, probed: bool, tag: Option<String>) -> bool {
         if !self.may_contact(&id) {
             return false;
         }
@@ -666,7 +685,7 @@ impl Node {
             if last.get(&id).is_some_and(|t| t.elapsed() < REGREET_INTERVAL) {
                 // Greeted moments ago: fine if nothing changed, otherwise
                 // the caller queues a retry.
-                return self.inner.nearby_tx.borrow().get(&id).is_some_and(|n| n.addrs == addrs);
+                return self.inner.nearby_tx.borrow().get(&id).is_some_and(|n| n.addrs == addrs && n.tag == tag);
             }
             let mut inflight = self.inner.hello_inflight.lock().unwrap();
             // Strangers can't queue unlimited hellos (spoofed mDNS floods).
@@ -691,6 +710,7 @@ impl Node {
             Ok(Ok((h, used))) => {
                 debug!(%id, name = %h.name, probed, ?used, "device is reachable");
                 self.inner.unanswered.lock().unwrap().remove(&id);
+                self.inner.retry_at.lock().unwrap().remove(&id);
                 // Only the address the authenticated hello actually came from
                 // is saved: announced ones can be spoofed, even next to the
                 // real one.
@@ -703,7 +723,8 @@ impl Node {
                 }
                 self.inner.nearby_tx.send_if_modified(|m| {
                     let can_receive = h.can_receive();
-                    let new = Nearby { name: h.name, os: h.os, version: h.version, can_receive, addrs, proven, probed };
+                    let new =
+                        Nearby { name: h.name, os: h.os, version: h.version, can_receive, addrs, tag, proven, probed };
                     if m.get(&id) == Some(&new) {
                         false
                     } else {
@@ -742,17 +763,19 @@ impl Node {
                         continue;
                     }
                     let addrs = with_loopback(endpoint_info.ip_addrs().copied().collect(), &self.local_addrs());
+                    let tag = endpoint_info.data.user_data().map(|u| u.to_string());
                     // New device, or a known one announcing new addresses
-                    // (it restarted, maybe renamed): say hello. mDNS isn't
-                    // authenticated, so addresses are only trusted once the
-                    // hello over them succeeds.
-                    let known = self.inner.nearby_tx.borrow().get(&id).map(|n| n.addrs.clone());
-                    if known.as_ref() == Some(&addrs) {
+                    // (it restarted) or a new tag (renamed, updated): say
+                    // hello. Otherwise nothing to do: mDNS itself shows it's
+                    // still there. mDNS isn't authenticated, so addresses
+                    // and names are only trusted once a hello succeeds.
+                    let known = self.inner.nearby_tx.borrow().get(&id).map(|n| (n.addrs.clone(), n.tag.clone()));
+                    if known.as_ref().is_some_and(|(a, t)| *a == addrs && *t == tag) {
                         continue;
                     }
                     let node = self.clone();
                     tokio::spawn(async move {
-                        if !node.greet(id, addrs.clone(), false).await {
+                        if !node.greet(id, addrs.clone(), false, tag).await {
                             node.queue_retry(id, addrs);
                         }
                     });
@@ -775,7 +798,7 @@ impl Node {
         loop {
             tokio::time::sleep(PROBE_INTERVAL).await;
             round = round.wrapping_add(1);
-            let refresh = round.is_multiple_of(REFRESH_EVERY);
+            let recheck = round.is_multiple_of(RECHECK_EVERY);
             let nearby = self.inner.nearby_tx.borrow().clone();
             // Forgotten devices found by probing drop out.
             self.inner.nearby_tx.send_if_modified(|m| {
@@ -787,50 +810,69 @@ impl Node {
             for dev in self.inner.store.list() {
                 let node = self.clone();
                 match nearby.get(&dev.id) {
-                    // mDNS has it: just refresh its name now and then.
-                    Some(n) if !n.probed => {
-                        if refresh {
-                            let addrs = n.addrs.clone();
-                            checks.spawn(async move {
-                                node.greet(dev.id, addrs, false).await;
-                            });
-                        }
-                    }
-                    // Found by probing earlier: still there?
-                    Some(_) => {
+                    // mDNS shows it's there, and it says hello again when
+                    // its name or addresses change: nothing to do.
+                    Some(n) if !n.probed => {}
+                    // Found by probing (mDNS blocked): still there?
+                    Some(_) if recheck => {
                         checks.spawn(async move {
-                            if !node.greet(dev.id, dev.last_addrs.clone(), true).await {
+                            if !node.greet(dev.id, dev.last_addrs.clone(), true, None).await {
                                 node.inner.nearby_tx.send_if_modified(|m| m.remove(&dev.id).is_some());
                             }
                         });
                     }
-                    // Not seen: try where it was last (or let iroh look it up).
-                    None => {
+                    Some(_) => {}
+                    // Not seen: try where it was last (or let iroh look it
+                    // up), less and less often while it doesn't answer.
+                    None if self.retry_due(&dev.id) => {
                         checks.spawn(async move {
-                            node.greet(dev.id, dev.last_addrs.clone(), true).await;
+                            let ok = node.greet(dev.id, dev.last_addrs.clone(), true, None).await;
+                            node.note_try(dev.id, ok);
                         });
                     }
+                    None => {}
                 }
             }
-            // Unpaired devices nearby: refresh their names now and then too
-            // (a rename shows up without waiting for a new announcement).
-            if refresh {
-                for (id, n) in nearby.iter().filter(|(id, n)| !n.probed && !self.inner.store.is_paired(id)) {
-                    let (node, id, addrs) = (self.clone(), *id, n.addrs.clone());
-                    checks.spawn(async move {
-                        node.greet(id, addrs, false).await;
-                    });
-                }
-            }
-            let retry: Vec<(EndpointId, Vec<SocketAddr>)> =
-                self.inner.unanswered.lock().unwrap().iter().map(|(k, v)| (*k, v.clone())).collect();
+            // Announced devices whose hello failed (e.g. a firewall prompt
+            // was open): retried with growing gaps as well.
+            let retry: Vec<(EndpointId, Vec<SocketAddr>)> = self
+                .inner
+                .unanswered
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(id, _)| self.retry_due(id))
+                .map(|(k, v)| (*k, v.clone()))
+                .collect();
             for (id, addrs) in retry {
                 let node = self.clone();
                 checks.spawn(async move {
-                    node.greet(id, addrs, false).await;
+                    let ok = node.greet(id, addrs, false, None).await;
+                    node.note_try(id, ok);
                 });
             }
             while checks.join_next().await.is_some() {}
+        }
+    }
+
+    /// Whether a device that didn't answer is due for another try.
+    fn retry_due(&self, id: &EndpointId) -> bool {
+        self.inner.retry_at.lock().unwrap().get(id).is_none_or(|(at, _)| Instant::now() >= *at)
+    }
+
+    /// Records a try: success clears the backoff, failure doubles the gap
+    /// (15 s, 30 s, 1 min, then every 2 min).
+    fn note_try(&self, id: EndpointId, ok: bool) {
+        let mut retry = self.inner.retry_at.lock().unwrap();
+        if ok {
+            retry.remove(&id);
+            return;
+        }
+        let gap = retry.get(&id).map_or(PROBE_INTERVAL, |(_, g)| (*g * 2).min(MAX_RETRY_GAP));
+        // Just under the gap, so the probe round that falls due catches it.
+        retry.insert(id, (Instant::now() + gap.saturating_sub(Duration::from_secs(1)), gap));
+        if retry.len() > MAX_UNANSWERED * 2 {
+            retry.retain(|_, (at, _)| Instant::now() < *at);
         }
     }
 
@@ -972,6 +1014,22 @@ pub fn parse_id(hex: &str) -> Option<TransferId> {
     Some(out)
 }
 
+/// A short tag of what a device's hello would say (name, version,
+/// protocols), published in its mDNS announcement. Other devices say hello
+/// again only when it changes, instead of every minute.
+fn info_tag(name: &str, protocols: &[String]) -> iroh::address_lookup::UserData {
+    let mut h = blake3::Hasher::new();
+    for part in [hello::clean_name(name).as_str(), env!("CARGO_PKG_VERSION")]
+        .into_iter()
+        .chain(protocols.iter().map(String::as_str))
+    {
+        h.update(part.as_bytes());
+        h.update(&[0]);
+    }
+    let hex: String = h.finalize().as_bytes()[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("s={hex}").parse().expect("a short ASCII tag is valid user data")
+}
+
 /// What to tell the user when `name`, running Sharere `theirs`, can't
 /// receive from this device: whichever side is older needs the update.
 pub fn update_needed(name: &str, theirs: &str) -> String {
@@ -998,6 +1056,42 @@ fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    /// The tag changes exactly when what the hello says changes.
+    #[test]
+    fn info_tag_follows_name_and_protocols() {
+        let p = hello::supported_protocols();
+        let tag = |name: &str, p: &[String]| info_tag(name, p).to_string();
+        assert_eq!(tag("Work PC", &p), tag("Work PC", &p));
+        assert_eq!(tag("Work PC", &p), tag("  Work PC ", &p), "the same name once cleaned");
+        assert_ne!(tag("Work PC", &p), tag("Home PC", &p));
+        assert_ne!(tag("Work PC", &p), tag("Work PC", &p[..1]));
+        assert!(tag("Work PC", &p).len() < 32, "small enough for every announcement");
+    }
+
+    /// A silent device is tried less and less often, and normally again
+    /// once it answers.
+    #[tokio::test]
+    async fn silent_devices_are_retried_with_growing_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::new(dir.path().to_path_buf());
+        c.download_dir = dir.path().join("dl");
+        let node = Node::start(c).await.unwrap();
+        let id = SecretKey::generate().public();
+        let gap = |n: &Node| n.inner.retry_at.lock().unwrap().get(&id).map(|(_, g)| g.as_secs());
+        assert!(node.retry_due(&id), "never tried: due");
+        let mut seen = vec![];
+        for _ in 0..5 {
+            node.note_try(id, false);
+            seen.push(gap(&node).unwrap());
+        }
+        assert_eq!(seen, [15, 30, 60, 120, 120]);
+        assert!(!node.retry_due(&id), "just failed: not due yet");
+        node.note_try(id, true);
+        assert_eq!(gap(&node), None);
+        assert!(node.retry_due(&id));
+        node.shutdown().await;
+    }
+
     #[test]
     fn update_message_names_the_older_side() {
         let older = update_needed("Acer", "0.0.1");

@@ -14,8 +14,26 @@ permissions:
   contents: write
 
 jobs:
+  # A tag must match the version in Cargo.toml (semantic versioning: one
+  # version for the app, the CLI and the installers).
+  check-version:
+    name: Tag matches Cargo.toml
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+          grep -q "^## \[$version\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
+
   bundle:
     name: Bundle (${{ matrix.name }})
+    needs: check-version
     strategy:
       fail-fast: false
       matrix:
@@ -74,9 +92,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="$GITHUB_REF_NAME"
+          # Release notes: this version's section of CHANGELOG.md.
+          awk -v v="${tag#v}" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
           # The four jobs race to create it; whoever is second just uploads.
           gh release view "$tag" >/dev/null 2>&1 \
-            || gh release create "$tag" --title "Sharere $tag" --notes "Installers built by GitHub Actions." \
+            || gh release create "$tag" --title "Sharere $tag" --notes-file notes.md \
             || sleep 10
           gh release upload "$tag" out/* --clobber
       # Run by hand from the Actions tab: keep the files as a workflow artifact.

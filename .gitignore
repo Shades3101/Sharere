@@ -1,2 +1,5 @@
 target/
 .DS_Store
+
+# Private working notes, never pushed.
+problems-and-fixes.md

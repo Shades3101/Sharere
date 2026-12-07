@@ -820,7 +820,7 @@ async fn receive_accepted(
         check_path_lengths(&root, &offer.entries)?;
         let offsets = prepare_partial(&pdir, &offer.entries).await?;
         // In use again: the stale-data sweep judges age by this.
-        let _ = filetime::set_file_mtime(&pdir, filetime::FileTime::now());
+        let _ = set_mtime(&pdir, filetime::FileTime::now());
         hide_dir(&root.join(PARTIAL_DIR));
         let needed: u64 = offer.entries.iter().zip(&offsets).map(|(e, o)| e.size() - o).sum();
         let avail = fs4::available_space(&root).unwrap_or(u64::MAX);
@@ -1161,11 +1161,19 @@ fn sync_dirs<'a>(_dirs: impl Iterator<Item = &'a PathBuf>) {
     }
 }
 
+/// Sets the modification time of a file or folder. Newer Rust marks
+/// `filetime`'s function deprecated; it still works, including for folders
+/// on Windows, so it is kept behind this one wrapper.
+#[allow(deprecated)]
+pub fn set_mtime(path: &Path, time: filetime::FileTime) -> std::io::Result<()> {
+    filetime::set_file_mtime(path, time)
+}
+
 fn apply_metadata(path: &Path, e: &Entry) {
     // Only plausible times: out-of-range values could overflow the OS time
     // type (e.g. on Windows).
     if let Some(t) = e.mtime.filter(|t| (0..=MAX_MTIME).contains(t)) {
-        let _ = filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(t, 0));
+        let _ = set_mtime(path, filetime::FileTime::from_unix_time(t, 0));
     }
     #[cfg(unix)]
     if e.executable {
@@ -1328,8 +1336,8 @@ mod tests {
         let ours = p.join(format!("{}-{}", "a".repeat(16), "b".repeat(32)));
         std::fs::create_dir_all(&ours).unwrap();
         let old = filetime::FileTime::from_unix_time(1_000_000, 0);
-        filetime::set_file_mtime(&ours, old).unwrap();
-        filetime::set_file_mtime(p.join("my-own-folder"), old).unwrap();
+        set_mtime(&ours, old).unwrap();
+        set_mtime(&p.join("my-own-folder"), old).unwrap();
         cleanup_stale_partials(dir.path(), &HashSet::new());
         assert!(!ours.exists());
         assert!(p.join("my-own-folder").exists());
@@ -1350,10 +1358,10 @@ mod tests {
         // Old folder, but a file inside was written just now.
         let written = folder("a");
         std::fs::write(written.join("0.part"), b"new data").unwrap();
-        filetime::set_file_mtime(&written, old).unwrap();
+        set_mtime(&written, old).unwrap();
         // Old folder of a transfer that is running right now.
         let running = folder("c");
-        filetime::set_file_mtime(&running, old).unwrap();
+        set_mtime(&running, old).unwrap();
         let in_use: HashSet<String> = [running.file_name().unwrap().to_str().unwrap().to_string()].into();
         cleanup_stale_partials(dir.path(), &in_use);
         assert!(written.exists() && running.exists());

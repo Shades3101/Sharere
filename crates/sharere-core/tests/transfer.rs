@@ -95,7 +95,7 @@ async fn sends_files_and_folders() {
     write(&src.path().join("Album/deep/er/two.txt"), b"two");
     write(&src.path().join("Album/empty.txt"), b"");
     std::fs::create_dir_all(src.path().join("Album/empty-dir")).unwrap();
-    filetime::set_file_mtime(src.path().join("Album/one.txt"), filetime::FileTime::from_unix_time(1_600_000_000, 0))
+    transfer::set_mtime(&src.path().join("Album/one.txt"), filetime::FileTime::from_unix_time(1_600_000_000, 0))
         .unwrap();
 
     let paths = vec![src.path().join("big.bin"), src.path().join("Album")];
@@ -106,9 +106,8 @@ async fn sends_files_and_folders() {
     assert_eq!(std::fs::read(b.dl.join("Album/deep/er/two.txt")).unwrap(), b"two");
     assert_eq!(std::fs::read(b.dl.join("Album/empty.txt")).unwrap(), b"");
     assert!(b.dl.join("Album/empty-dir").is_dir());
-    let mtime =
-        filetime::FileTime::from_last_modification_time(&std::fs::metadata(b.dl.join("Album/one.txt")).unwrap());
-    assert_eq!(mtime.unix_seconds(), 1_600_000_000);
+    let mtime = std::fs::metadata(b.dl.join("Album/one.txt")).unwrap().modified().unwrap();
+    assert_eq!(mtime.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_600_000_000);
     // Partial folder is cleaned up.
     assert!(!b.dl.join(transfer::PARTIAL_DIR).exists());
 }
@@ -559,7 +558,7 @@ async fn resume_keeps_unchanged_files_when_selection_changes() {
 
     // The user edits the small file, then tries again.
     write(&src.path().join("Set/notes.txt"), b"version two");
-    filetime::set_file_mtime(src.path().join("Set/notes.txt"), filetime::FileTime::from_unix_time(1_700_000_000, 0))
+    transfer::set_mtime(&src.path().join("Set/notes.txt"), filetime::FileTime::from_unix_time(1_700_000_000, 0))
         .unwrap();
     let sel2 = transfer::collect(&[src.path().join("Set")]).unwrap();
     assert_ne!(sel1.entries, sel2.entries);

@@ -113,7 +113,7 @@ Prerequisites: [Rust](https://rustup.rs) (stable) and the Tauri CLI
 the WebKitGTK development packages:
 
 ```sh
-sudo apt-get install libwebkit2gtk-4.1-dev libxdo-dev libssl-dev librsvg2-dev
+sudo apt-get install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libssl-dev librsvg2-dev
 ```
 
 ```sh

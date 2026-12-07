@@ -11,6 +11,7 @@ commits from `f17c5ec` on; the last one is the round-4 fix.
 | Review round 2: the fixes themselves, looking for regressions | **26 more problems found and fixed** (12 upheld by both checkers, 14 judged by hand after the checkers hit a usage limit), plus 1 found in self-review. 2 findings rejected. See [Review round 2](#review-round-2). |
 | Review round 3: the round-2 fixes | **9 more problems confirmed by both checkers** (all low severity) **and fixed**, plus 1 test-timing margin. Nothing rejected. See [Review round 3](#review-round-3). |
 | Review round 4: the round-3 fixes | **1 more problem confirmed by both checkers** (low severity, CLI only: a side effect of a round-3 fix) **and fixed**, with two new terminal tests. See [Review round 4](#review-round-4). |
+| Review rounds 5 and 6 | **Nothing found.** Round 5 (2 reviewers) read the round-4 fix; round 6 (3 fresh reviewers) re-read all round-3 and round-4 fixes. **Two clean rounds in a row: the plan's stopping rule is met.** |
 | Bugs found by running the app and stress tests | 13 found and fixed (list below). |
 | Dependency scan (`cargo audit`, 711 crates) | **No known vulnerabilities.** Warnings only (details below). |
 | Fuzzing, at least one hour per run | No crash or hang in Sharere. Two runs failed, both because a **test** expected Sharere to accept names it deliberately refuses. The tests were corrected. **The final hour, on the round-2 code (`91ec4c7`): 43 full passes, 0 failures.** |
@@ -292,8 +293,10 @@ Three reviewers read the round-3 fixes, and each finding went to two skeptics. A
 |---|---|---|
 | CLI: the round-3 fix for `listen &` made a background read fail, and the reader then stopped for good. After `fg` (or Ctrl-Z, `bg`, `fg`) prompts were still shown, but typed answers were ignored: an offer in Ask mode was declined after 2 minutes, and a pairing request could not be confirmed. | While the process is a background job of its terminal, a failed read waits ¼ s and tries again. Only real end of input stops the reader. | `background_listen_answers_prompts_after_fg` and `suspended_listen_answers_prompts_after_fg`: a real pseudo-terminal, interactive bash with job control, a second device asking to pair while the job is in the background, and the answer typed after `fg`. Both fail without the fix (the answer is never read). |
 
+## Review rounds 5 and 6
+
+Round 5: two reviewers read the round-4 fix (`2730fb5`): the stdin reader and the new terminal tests, including whether those tests can run reliably on the CI machines. Round 6: three fresh reviewers re-read every round-3 and round-4 fix (`d3f719e`, `65b0145`, `2730fb5`) in the core, the CLI and the desktop app. All five agents ran and none reported a problem.
+
 ### Status of "two clean rounds in a row"
 
-The number of new problems per round: 64, then 26, then 9, then 1. Rounds 2 to 4 each reviewed the previous round's fixes, and every later finding was smaller than the one before. Round 4's only finding was a side effect of a round-3 fix, in the command-line tool.
-
-The plan's rule is not met yet. It asks for two rounds in a row that find nothing new, and round 4 still found one problem.
+The number of new problems per round: 64, 26, 9, 1, then **0 and 0**. The plan's rule (keep reviewing until two rounds in a row find nothing new) is met.

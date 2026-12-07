@@ -44,9 +44,10 @@ command-line tool); use `--data-dir` to run a separate test identity.
 - Both laptops must have Sharere open and be on the **same Wi-Fi**. Guest and
   public networks often stop devices from seeing each other.
 - **macOS:** allow Sharere in *System Settings › Privacy & Security › Local Network*.
-- **Windows:** allow Sharere on *Private networks* when asked, and set your
-  Wi-Fi to *Private*. The installer adds this firewall rule when it has
-  administrator rights.
+- **Windows:** the installer lets Sharere through Windows Firewall on every
+  network type (home, work and public) when it has administrator rights.
+  Otherwise, allow Sharere when Windows asks, and tick *Public networks* too
+  if you use it on public Wi-Fi. This is safe: only paired devices can send.
 - Once two laptops are paired, Sharere remembers where it last saw the other
   one and tries that address directly. Paired devices can still be found on
   networks that block discovery.
@@ -129,7 +130,7 @@ CI=true cargo tauri build              # installers for the current OS
 | OS | Output | Notes |
 |---|---|---|
 | macOS | `target/release/bundle/dmg/Sharere_*.dmg` | Not notarized. After dragging it to Applications, the first launch needs **System Settings › Privacy & Security › Open Anyway** (macOS 15+), or run `xattr -dr com.apple.quarantine /Applications/Sharere.app`. Notarizing needs an Apple Developer account. |
-| Windows | `target/release/bundle/nsis/Sharere_*-setup.exe` | Adds a Windows Firewall rule for private networks. |
+| Windows | `target/release/bundle/nsis/Sharere_*-setup.exe` | Adds a Windows Firewall rule for Sharere on all network types. |
 | Linux | `.deb` and `.AppImage` in `target/release/bundle/` | For the tray icon on GNOME, install the *AppIndicator* extension. |
 
 You can only build each installer on its own OS. The **Build installers**

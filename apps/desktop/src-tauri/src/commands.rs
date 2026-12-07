@@ -244,6 +244,10 @@ pub async fn diagnostics(app: AppHandle, state: State<'_, AppState>) -> R<String
     }
     let _ = writeln!(out, "\n--- recent log ---");
     out.push_str(&crate::logs::recent(&state.data_dir));
+    if let Some(crashes) = crate::logs::crashes(&state.data_dir) {
+        let _ = writeln!(out, "\n--- crashes ---");
+        out.push_str(&crashes);
+    }
     Ok(out)
 }
 

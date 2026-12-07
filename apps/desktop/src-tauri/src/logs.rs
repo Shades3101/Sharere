@@ -46,6 +46,32 @@ pub fn init(data_dir: &Path) -> Option<WorkerGuard> {
     }
 }
 
+/// Records a crash in `crash.log` next to the logs, written directly (the
+/// normal log writer runs on its own thread and may not get to it), then
+/// lets the default handler run.
+pub fn record_crashes(data_dir: &Path) {
+    let path = dir(data_dir).join("crash.log");
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let line = format!(
+            "{:?} Sharere {} crashed: {info}\n{}\n",
+            std::time::SystemTime::now(),
+            env!("CARGO_PKG_VERSION"),
+            std::backtrace::Backtrace::force_capture()
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = std::io::Write::write_all(&mut f, line.as_bytes());
+        }
+        tracing::error!("crashed: {info}");
+        default(info);
+    }));
+}
+
+/// The end of `crash.log`, if Sharere ever crashed.
+pub fn crashes(data_dir: &Path) -> Option<String> {
+    tail(&dir(data_dir).join("crash.log"), 16 * 1024).ok().filter(|s| !s.is_empty())
+}
+
 /// The end of the newest log file (whole lines only).
 pub fn recent(data_dir: &Path) -> String {
     let newest = std::fs::read_dir(dir(data_dir))
@@ -97,6 +123,17 @@ mod tests {
         tracing::info!(target: "sharere_desktop", "written to the log file");
         drop(guard); // flushes
         assert!(recent(dir.path()).contains("written to the log file"), "{}", recent(dir.path()));
+    }
+
+    #[test]
+    fn crashes_are_written_down() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(super::dir(dir.path())).unwrap();
+        record_crashes(dir.path());
+        let _ = std::thread::spawn(|| panic!("deliberate test crash")).join();
+        let _ = std::panic::take_hook(); // back to the default for other tests
+        let report = crashes(dir.path()).expect("a crash record");
+        assert!(report.contains("deliberate test crash"), "{report}");
     }
 
     #[test]

@@ -7,6 +7,11 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- The log records when Sharere quits, and crashes are written to
+  `logs/crash.log` (included in **Copy diagnostics**), so a Sharere that
+  stopped can be told apart from one that crashed.
+
 ## [0.2.1] - 2026-12-07
 
 ### Changed

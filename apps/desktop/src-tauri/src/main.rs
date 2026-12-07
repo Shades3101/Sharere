@@ -42,6 +42,7 @@ fn main() {
     let data_dir = std::env::var_os("SHARERE_DATA_DIR").map(Into::into).unwrap_or_else(sharere_core::default_data_dir);
     // Kept until the app exits, or the last log lines would be lost.
     let _log_guard = logs::init(&data_dir);
+    logs::record_crashes(&data_dir);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), os = std::env::consts::OS, "Sharere starting");
 
     let autostart = tauri_plugin_autostart::Builder::new().args([HIDDEN_ARG]);
@@ -115,6 +116,8 @@ fn main() {
         // Closing the window destroys it, but Sharere keeps running in the
         // tray. (Quit and updates exit with a code, which is let through.)
         tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+        // So a stopped Sharere can be told apart from a crashed one.
+        tauri::RunEvent::Exit => tracing::info!("Sharere quitting"),
         // macOS: clicking the Dock icon (or opening the app again) brings
         // the window back.
         #[cfg(target_os = "macos")]

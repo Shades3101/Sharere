@@ -8,11 +8,19 @@
 ; install the rule is attempted and, if that fails, Windows shows its
 ; usual "allow access" prompt the first time Sharere runs instead.
 
+;
+; Right-click > Send to > Sharere: Explorer starts Sharere.exe with the
+; selected files and folders, and Sharere asks which device to send them
+; to (a running Sharere takes them over). Installers also run for updates,
+; so existing installs get the shortcut with their next update.
+
 !macro NSIS_HOOK_POSTINSTALL
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Sharere"'
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="Sharere" dir=in action=allow program="$INSTDIR\Sharere.exe" enable=yes profile=any'
+  CreateShortCut "$SENDTO\Sharere.lnk" "$INSTDIR\Sharere.exe" "" "$INSTDIR\Sharere.exe" 0 SW_SHOWNORMAL "" "Send with Sharere"
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Sharere"'
+  Delete "$SENDTO\Sharere.lnk"
 !macroend

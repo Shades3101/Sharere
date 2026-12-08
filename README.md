@@ -19,9 +19,15 @@ internet.
    **Codes match** on both.
 3. **Send.** Drag files or folders onto a device, or click the device and
    choose *Send files…*, *Send a folder…* or *Send clipboard text*. The tray
-   menu also has **Send files to ▸**.
+   menu also has **Send files to ▸**. Or right-click them where they are:
+   - **Windows:** **Send to › Sharere** (on Windows 11 under *Show more
+     options*).
+   - **macOS:** **Open With › Sharere**. Sharere is never made the default
+     app for any file.
 
-Received files go to `Downloads/Sharere`. You can change this in Settings.
+   Sharere then asks which device to send them to.
+
+Received files go to `Downloads/Sharere`, in a folder named after the device that sent them. You can change the folder in Settings.
 Received text is copied straight to your clipboard.
 
 ### Settings

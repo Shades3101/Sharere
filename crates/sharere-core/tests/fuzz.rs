@@ -307,7 +307,7 @@ async fn hostile_peer_cannot_break_receiver() {
         .await
         .expect("victim must still answer")
         .expect("normal transfer must still work");
-    assert_eq!(std::fs::read(b.dl.join("real.txt")).unwrap(), b"still alive");
+    assert_eq!(std::fs::read(b.dl.join("attacker").join("real.txt")).unwrap(), b"still alive");
     // Nothing escaped the download folder.
     let parent = b.dl.parent().unwrap();
     for e in std::fs::read_dir(parent).unwrap() {
@@ -426,7 +426,8 @@ impl TreeRig {
                 .await
                 .expect("no hang")
         });
-        let received = || if self.b.dl.exists() { snapshot(&self.b.dl) } else { vec![] };
+        let got = self.b.dl.join("A");
+        let received = || if got.exists() { snapshot(&got) } else { vec![] };
 
         if items.iter().any(|(n, _)| is_device_name(n)) {
             let msg = match sent {

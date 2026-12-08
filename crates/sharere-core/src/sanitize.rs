@@ -133,6 +133,23 @@ pub fn check_entries<'a>(entries: impl IntoIterator<Item = (&'a str, bool)>) -> 
     Ok(())
 }
 
+/// The folder received files go in, named after the device that sent
+/// them ("Kirti's PC"). The name comes from the other device, so it is
+/// made safe: characters no system allows become "_", and a name that is
+/// still unusable (empty, "..", "CON") becomes "Other devices".
+pub fn device_folder(name: &str) -> String {
+    let s: String = name.chars().map(|c| if is_forbidden_char(c) { '_' } else { c }).collect();
+    let mut s = s.trim().trim_end_matches(['.', ' ']).to_string();
+    while s.len() > MAX_COMPONENT {
+        s.pop();
+    }
+    if check_component(&s).is_ok() && !s.starts_with('.') {
+        s
+    } else {
+        "Other devices".into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +243,18 @@ mod tests {
                 proptest::prop_assert!(!s.contains("..".to_string().as_str()) || s.split('/').all(|c| c != ".."));
             }
         }
+    }
+
+    #[test]
+    fn device_folders_are_safe_names() {
+        assert_eq!(device_folder("Kirti's PC"), "Kirti's PC");
+        assert_eq!(device_folder("a/b\\c:d"), "a_b_c_d");
+        assert_eq!(device_folder(".."), "Other devices");
+        assert_eq!(device_folder("..."), "Other devices");
+        assert_eq!(device_folder("CON"), "Other devices");
+        assert_eq!(device_folder("  "), "Other devices");
+        assert_eq!(device_folder(".hidden"), "Other devices");
+        assert_eq!(device_folder("Mac. "), "Mac");
+        assert!(device_folder(&"é".repeat(300)).len() <= MAX_COMPONENT);
     }
 }

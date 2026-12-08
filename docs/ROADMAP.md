@@ -44,7 +44,7 @@ changes; a patch release (0.x.y) only fixes bugs.
 | **0.1.0** (released) | Same Wi-Fi, pairing, files, folders, text, resume, Windows/macOS/Linux installers |
 | **0.2.0** (released) Foundations | Protocol version check with a clear "update the other laptop" message, auto-update from GitHub releases, log file and "Copy diagnostics", ask for a device name on first launch |
 | **0.3.0** (released) Says why it's slow | Slow transfers say why (other apps using the network, weak Wi-Fi, a congested network) on both computers; resuming doesn't re-read what was already checked; gone devices leave Nearby |
-| **0.4.0** Feels native | Windows right-click "Send to", macOS Share menu / Finder item, Linux file-manager action; notifications with Open / Show in folder |
+| **0.4.0** (released) Feels native | Windows right-click "Send to" and macOS Open With; a folder per sending device; the Windows window opens at once. Next (0.4.x): Linux file-manager action, notifications with Open / Show in folder |
 | **0.5.0** AirDrop-style receiving | "Paired only / Everyone for 10 minutes / Off", Accept with previews, device icons |
 | **0.6.0** Better than AirDrop | Queue for offline devices, send to several devices, transfer history |
 | **0.7.0** | Shared clipboard (opt-in) |

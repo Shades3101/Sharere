@@ -8,5 +8,24 @@
   <array>
     <string>_sharere._udp</string>
   </array>
+  <!-- Right-click > Open With > Sharere for any file or folder, to send it.
+       "Alternate": Sharere is listed but never becomes the default app for
+       anything. -->
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Files and folders to send</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.item</string>
+        <string>public.folder</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>

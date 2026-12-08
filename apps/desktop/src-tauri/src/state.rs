@@ -141,9 +141,10 @@ pub async fn apply_settings(app: &AppHandle, new: &Settings, old: &Settings) -> 
     Ok(())
 }
 
-/// Shows the window, creating it if it was closed. (Closing destroys it:
-/// the web view is most of the app's memory, and Sharere spends most of its
-/// time in the tray. A new window rebuilds itself from the journal.)
+/// Shows the window, creating it if it was closed. (On macOS and Linux
+/// closing destroys it: the web view is most of the app's memory, and
+/// Sharere spends most of its time in the tray. A new window rebuilds
+/// itself from the journal. On Windows closing only hides it: see main.rs.)
 pub fn show_window(app: &AppHandle) {
     let w = match app.get_webview_window("main") {
         Some(w) => w,

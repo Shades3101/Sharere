@@ -30,6 +30,16 @@ fn path_args(args: &[String], cwd: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Local paths of the files and folders macOS asked Sharere to open.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn file_paths(urls: &[tauri::Url]) -> Vec<String> {
+    urls.iter()
+        .filter_map(|u| u.to_file_path().ok())
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
 /// Queues paths for sending and tells the window (which may not be
 /// listening yet — it also asks for them when it starts).
 fn hand_over_paths(app: &tauri::AppHandle, paths: Vec<String>) {
@@ -123,9 +133,60 @@ fn main() {
         // the window back.
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => show_window(_app),
+        // macOS: Finder's Open With > Sharere (or files dropped on the app
+        // icon) hand the files over this way, also when it starts Sharere.
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Opened { urls } => {
+            show_window(_app);
+            hand_over_paths(_app, file_paths(&urls));
+        }
+        // Windows: closing only hides the window. Building a new web view
+        // takes seconds on a PC short of memory, so opening it again would
+        // feel slow; a hidden one is kept small instead (see lowmem).
+        #[cfg(windows)]
+        tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { api, .. }, .. }
+            if label == "main" =>
+        {
+            use tauri::Manager;
+            api.prevent_close();
+            if let Some(w) = _app.get_webview_window("main") {
+                let _ = w.hide();
+            }
+            lowmem::set_low(_app, true);
+        }
         tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Focused(focused), .. } if label == "main" => {
             lowmem::set_low(_app, !focused)
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opened_files_become_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("photo one.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        let urls = [
+            tauri::Url::from_file_path(&file).unwrap(),
+            tauri::Url::from_directory_path(dir.path()).unwrap(),
+            tauri::Url::parse("https://example.com/a.txt").unwrap(),
+            tauri::Url::from_file_path(dir.path().join("gone.txt")).unwrap(),
+        ];
+        let paths = file_paths(&urls);
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(paths[0].ends_with("photo one.jpg"), "spaces decoded: {paths:?}");
+    }
+
+    #[test]
+    fn send_to_arguments_become_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
+        let args: Vec<String> = ["Sharere.exe", "a.txt", "--hidden", "missing.txt"].map(String::from).into();
+        let paths = path_args(&args, dir.path());
+        assert_eq!(paths, [dir.path().join("a.txt").to_string_lossy().into_owned()]);
+    }
 }

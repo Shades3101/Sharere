@@ -7,6 +7,21 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
+### Added
+- Send from the right-click menu: on Windows, Send to › Sharere (any
+  files or folders); on macOS, Open With › Sharere. Sharere opens with
+  the files picked, ready to choose a device.
+- Received files are kept in a folder per device: Downloads/Sharere/
+  <device name>/, so you can tell where each one came from. (Files
+  received before stay where they are.)
+
+### Fixed
+- Windows: the window opened slowly on a PC short of memory, because
+  closing it threw away the web view and opening rebuilt it. Closing now
+  hides it (kept small while hidden), so it opens at once.
+
 ### Changed
 - Smoother on a busy computer (Windows): transfer files are read and
   written at low disk priority, so other apps, and Windows loading memory
@@ -140,7 +155,8 @@ First release: sharing between your own laptops on the same network.
 - Bug check before release: 6 review rounds, fuzzing, stress and property
   tests, dependency scan. See [docs/BUGCHECK.md](docs/BUGCHECK.md).
 
-[Unreleased]: https://github.com/Shades3101/Sharere/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Shades3101/Sharere/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Shades3101/Sharere/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Shades3101/Sharere/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/Shades3101/Sharere/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Shades3101/Sharere/compare/v0.2.0...v0.2.1

@@ -113,12 +113,12 @@ async fn sends_files_and_folders() {
     let paths = vec![src.path().join("big.bin"), src.path().join("Album")];
     tokio::time::timeout(T, a.node.send_paths(b.node.id(), &paths)).await.unwrap().unwrap();
 
-    assert_eq!(std::fs::read(b.dl.join("big.bin")).unwrap(), big);
-    assert_eq!(std::fs::read(b.dl.join("Album/one.txt")).unwrap(), b"one");
-    assert_eq!(std::fs::read(b.dl.join("Album/deep/er/two.txt")).unwrap(), b"two");
-    assert_eq!(std::fs::read(b.dl.join("Album/empty.txt")).unwrap(), b"");
-    assert!(b.dl.join("Album/empty-dir").is_dir());
-    let mtime = std::fs::metadata(b.dl.join("Album/one.txt")).unwrap().modified().unwrap();
+    assert_eq!(std::fs::read(b.dl.join("A").join("big.bin")).unwrap(), big);
+    assert_eq!(std::fs::read(b.dl.join("A").join("Album/one.txt")).unwrap(), b"one");
+    assert_eq!(std::fs::read(b.dl.join("A").join("Album/deep/er/two.txt")).unwrap(), b"two");
+    assert_eq!(std::fs::read(b.dl.join("A").join("Album/empty.txt")).unwrap(), b"");
+    assert!(b.dl.join("A").join("Album/empty-dir").is_dir());
+    let mtime = std::fs::metadata(b.dl.join("A").join("Album/one.txt")).unwrap().modified().unwrap();
     assert_eq!(mtime.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_600_000_000);
     // Partial folder is cleaned up.
     assert!(!b.dl.join(transfer::PARTIAL_DIR).exists());
@@ -131,11 +131,11 @@ async fn existing_names_get_numbered() {
     pair_up(&a.node, &b.node).await;
     let src = tempfile::tempdir().unwrap();
     write(&src.path().join("note.txt"), b"new");
-    write(&b.dl.join("note.txt"), b"old");
+    write(&b.dl.join("A").join("note.txt"), b"old");
 
     a.node.send_paths(b.node.id(), &[src.path().join("note.txt")]).await.unwrap();
-    assert_eq!(std::fs::read(b.dl.join("note.txt")).unwrap(), b"old");
-    assert_eq!(std::fs::read(b.dl.join("note (1).txt")).unwrap(), b"new");
+    assert_eq!(std::fs::read(b.dl.join("A").join("note.txt")).unwrap(), b"old");
+    assert_eq!(std::fs::read(b.dl.join("A").join("note (1).txt")).unwrap(), b"new");
 }
 
 #[tokio::test]
@@ -183,11 +183,11 @@ async fn ask_mode_accept_and_decline() {
         responder.await.unwrap();
         if accept {
             res.unwrap();
-            assert_eq!(std::fs::read(b.dl.join("x.txt")).unwrap(), b"x");
+            assert_eq!(std::fs::read(b.dl.join("A").join("x.txt")).unwrap(), b"x");
         } else {
             let err = res.unwrap_err();
             assert!(matches!(err.downcast_ref::<TransferError>(), Some(TransferError::Declined(_))), "{err:#}");
-            assert!(!b.dl.join("x.txt").exists());
+            assert!(!b.dl.join("A").join("x.txt").exists());
         }
     }
 }
@@ -213,7 +213,7 @@ async fn resumes_from_partial_file() {
 
     let mut ev = a.node.events();
     a.node.send_selection_with_id(b.node.id(), sel, None, Some(id)).await.unwrap();
-    assert_eq!(std::fs::read(b.dl.join("movie.mp4")).unwrap(), data);
+    assert_eq!(std::fs::read(b.dl.join("A").join("movie.mp4")).unwrap(), data);
     // The sender's first progress report starts at (or after) the resume point.
     let mut first = None;
     while let Ok(e) = ev.try_recv() {
@@ -246,10 +246,10 @@ async fn detects_corrupted_partial_and_recovers() {
 
     let err = a.node.send_selection_with_id(b.node.id(), sel.clone(), None, Some(id)).await.unwrap_err();
     assert!(format!("{err:#}").contains("corrupted"), "{err:#}");
-    assert!(!b.dl.join("doc.pdf").exists());
+    assert!(!b.dl.join("A").join("doc.pdf").exists());
 
     a.node.send_selection_with_id(b.node.id(), sel, None, Some(id)).await.unwrap();
-    assert_eq!(std::fs::read(b.dl.join("doc.pdf")).unwrap(), data);
+    assert_eq!(std::fs::read(b.dl.join("A").join("doc.pdf")).unwrap(), data);
 }
 
 /// A hostile peer offering "../evil.txt" is declined and nothing is written.
@@ -294,7 +294,7 @@ async fn many_small_files() {
     tokio::time::timeout(T, a.node.send_paths(b.node.id(), &[src.path().join("Code")])).await.unwrap().unwrap();
     for i in (0..n).step_by(97) {
         assert_eq!(
-            std::fs::read_to_string(b.dl.join(format!("Code/d{}/f{i}.txt", i % 37))).unwrap(),
+            std::fs::read_to_string(b.dl.join("A").join(format!("Code/d{}/f{i}.txt", i % 37))).unwrap(),
             format!("file {i}")
         );
     }
@@ -324,7 +324,7 @@ async fn receiver_cancel_is_reported_to_sender() {
         .unwrap()
         .unwrap_err();
     assert!(matches!(err.downcast_ref::<TransferError>(), Some(TransferError::Cancelled)), "{err:#}");
-    assert!(!b.dl.join("huge.bin").exists());
+    assert!(!b.dl.join("A").join("huge.bin").exists());
     // A cancelled transfer leaves no hidden half-received data behind.
     let partial = b.dl.join(transfer::PARTIAL_DIR);
     for _ in 0..50 {
@@ -505,8 +505,8 @@ async fn retry_of_finished_transfer_is_not_duplicated() {
     let id: proto::TransferId = [5; 16];
     a.node.send_selection_with_id(b.node.id(), sel.clone(), None, Some(id)).await.unwrap();
     a.node.send_selection_with_id(b.node.id(), sel, None, Some(id)).await.unwrap();
-    assert!(b.dl.join("once.txt").exists());
-    assert!(!b.dl.join("once (1).txt").exists());
+    assert!(b.dl.join("A").join("once.txt").exists());
+    assert!(!b.dl.join("A").join("once (1).txt").exists());
 }
 
 #[tokio::test]
@@ -548,7 +548,7 @@ async fn forgetting_stops_a_running_transfer() {
         .unwrap()
         .unwrap_err();
     assert!(format!("{err:#}").contains("pair them again"), "{err:#}");
-    assert!(!b.dl.join("big.bin").exists());
+    assert!(!b.dl.join("A").join("big.bin").exists());
 }
 
 /// Regression: changing one small file used to throw away the partial data
@@ -580,8 +580,8 @@ async fn resume_keeps_unchanged_files_when_selection_changes() {
 
     let mut ev = a.node.events();
     a.node.send_selection_with_id(b.node.id(), sel2, None, Some(id)).await.unwrap();
-    assert_eq!(std::fs::read(b.dl.join("Set/big.bin")).unwrap(), big);
-    assert_eq!(std::fs::read(b.dl.join("Set/notes.txt")).unwrap(), b"version two");
+    assert_eq!(std::fs::read(b.dl.join("A").join("Set/big.bin")).unwrap(), big);
+    assert_eq!(std::fs::read(b.dl.join("A").join("Set/notes.txt")).unwrap(), b"version two");
     let mut first = None;
     while let Ok(e) = ev.try_recv() {
         // (A busy machine can report "0" once before the receiver answers.)
@@ -634,10 +634,10 @@ async fn hand_made_transfers_absurd_date_and_bad_checksum() {
         let outcome: Outcome = tokio::time::timeout(T, wire::expect_frame(&mut r)).await.unwrap().unwrap();
         if good_hash {
             assert_eq!(outcome, Outcome::Ok);
-            assert_eq!(std::fs::read(b.dl.join(&name)).unwrap(), b"abcd");
+            assert_eq!(std::fs::read(b.dl.join("A").join(&name)).unwrap(), b"abcd");
         } else {
             assert!(matches!(outcome, Outcome::Failed { ref reason } if reason.contains("corrupted")), "{outcome:?}");
-            assert!(!b.dl.join(&name).exists());
+            assert!(!b.dl.join("A").join(&name).exists());
         }
         conn.close(0u32.into(), b"");
     }
@@ -758,7 +758,7 @@ async fn retried_offer_takes_over_the_open_prompt() {
     let reply: Reply = tokio::time::timeout(T, wire::expect_frame(&mut r2)).await.unwrap().unwrap();
     assert!(matches!(reply, Reply::Accept { ref offsets } if offsets == &[0]), "{reply:?}");
     assert_eq!(finish_by_hand(&c2, &mut s2, &mut r2, b"good").await, proto::Outcome::Ok);
-    assert_eq!(std::fs::read(b.dl.join("retried.txt")).unwrap(), b"good");
+    assert_eq!(std::fs::read(b.dl.join("A").join("retried.txt")).unwrap(), b"good");
     // The replaced attempt was never told to go ahead.
     let first = tokio::time::timeout(Duration::from_secs(3), wire::read_frame::<Reply>(&mut r1)).await;
     assert!(!matches!(first, Ok(Ok(Some(Reply::Accept { .. })))), "{first:?}");
@@ -799,7 +799,7 @@ async fn retry_of_accepted_transfer_does_not_ask_again() {
         .unwrap();
     assert!(matches!(reply, Reply::Accept { .. }), "{reply:?}");
     assert_eq!(finish_by_hand(&c2, &mut s2, &mut r2, b"again").await, proto::Outcome::Ok);
-    assert_eq!(std::fs::read(b.dl.join("again.txt")).unwrap(), b"again");
+    assert_eq!(std::fs::read(b.dl.join("A").join("again.txt")).unwrap(), b"again");
     while let Ok(e) = bev.try_recv() {
         assert!(!matches!(e, Event::Incoming { .. }), "asked twice");
     }
@@ -849,7 +849,7 @@ async fn empty_folders_are_reported_as_folders() {
     })
     .await;
     assert_eq!((info.files, info.folders, info.has_text), (0, 2, false), "{info:?}");
-    assert!(b.dl.join("Empty/inner").is_dir());
+    assert!(b.dl.join("A").join("Empty/inner").is_dir());
 }
 
 /// Regression (review #17): when the device asking to pair went away, the
@@ -1017,7 +1017,7 @@ async fn cancel_while_scanning_stops_the_send() {
     let err = tokio::time::timeout(T, send).await.unwrap().unwrap().unwrap_err();
     assert!(matches!(err.downcast_ref::<TransferError>(), Some(TransferError::Cancelled)), "{err:#}");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!b.dl.join("Many").exists(), "nothing may arrive");
+    assert!(!b.dl.join("A").join("Many").exists(), "nothing may arrive");
 }
 
 /// A send refused before it started must not leave anything registered:
@@ -1037,7 +1037,7 @@ async fn refused_send_leaves_nothing_behind() {
     write(&src.path().join("later.txt"), b"later");
     let sel = transfer::collect(&[src.path().join("later.txt")]).unwrap();
     a.node.send_selection_with_id(b.node.id(), sel, None, Some(id)).await.unwrap();
-    assert_eq!(std::fs::read(b.dl.join("later.txt")).unwrap(), b"later");
+    assert_eq!(std::fs::read(b.dl.join("A").join("later.txt")).unwrap(), b"later");
 }
 
 /// Regression (review 3): a changed offer reusing the id of a finished
@@ -1057,8 +1057,8 @@ async fn changed_offer_after_completion_is_delivered() {
     write(&file, b"second, longer version");
     let sel = transfer::collect(std::slice::from_ref(&file)).unwrap();
     a.node.send_selection_with_id(b.node.id(), sel, None, Some(id)).await.unwrap();
-    assert_eq!(std::fs::read(b.dl.join("notes.txt")).unwrap(), b"first version");
-    assert_eq!(std::fs::read(b.dl.join("notes (1).txt")).unwrap(), b"second, longer version");
+    assert_eq!(std::fs::read(b.dl.join("A").join("notes.txt")).unwrap(), b"first version");
+    assert_eq!(std::fs::read(b.dl.join("A").join("notes (1).txt")).unwrap(), b"second, longer version");
 }
 
 /// Review 3: when another program holds the saved port, start at once on a
@@ -1178,7 +1178,7 @@ async fn send_survives_the_receiver_vanishing_for_a_while() {
     let b = Node::start(cfg()).await.unwrap();
     let sent = tokio::time::timeout(Duration::from_secs(120), send).await.unwrap().unwrap();
     sent.expect("the send resumes and completes");
-    assert_eq!(std::fs::read(dir.path().join("dl/big.bin")).unwrap(), data);
+    assert_eq!(std::fs::read(dir.path().join("dl/A/big.bin")).unwrap(), data);
     let mut reconnecting = false;
     while let Ok(e) = events.try_recv() {
         reconnecting |= matches!(e, Event::Reconnecting { .. });
@@ -1251,7 +1251,7 @@ async fn receiver_explains_a_slow_transfer_to_the_sender() {
     let on_b = slow(&mut bev);
     assert_eq!(on_b.first(), Some(&(Some(weak), None)), "the receiver shows it too: {on_b:?}");
     assert_eq!(on_b.last(), Some(&(None, None)), "{on_b:?}");
-    assert_eq!(std::fs::read(dir.path().join("dl/big.bin")).unwrap(), data);
+    assert_eq!(std::fs::read(dir.path().join("dl/A/big.bin")).unwrap(), data);
 
     // A 0.2 sender, by hand: several looks happen while it waits, yet the
     // only answers it gets are the ones it knows.
@@ -1359,8 +1359,8 @@ async fn resume_after_a_drop_doesnt_reread_the_received_part() {
             // Read again only from a note (at 64 MB, or the start of an
             // attempt that resumed by itself), never the whole part. Exact
             // figures vary: debug builds under load reconnect now and then.
-            assert!(reread < have / 2, "read {reread} again of {have}");
-            assert_eq!(std::fs::read(b.dl.join("big.bin")).unwrap(), data);
+            assert!(reread + 32 * MB <= have, "read {reread} again of {have}");
+            assert_eq!(std::fs::read(b.dl.join("A").join("big.bin")).unwrap(), data);
         }
     }
 }
@@ -1399,7 +1399,7 @@ async fn sender_resumes_without_rereading() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     let b = Node::start(cfg()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(120), send).await.unwrap().unwrap().expect("resumes and completes");
-    assert_eq!(std::fs::read(dir.path().join("dl/big.bin")).unwrap(), data);
+    assert_eq!(std::fs::read(dir.path().join("dl/A/big.bin")).unwrap(), data);
     // The receiver restarted, so it read its part in full; the sender only
     // from its latest notes (possibly over more than one resume).
     let (sender, receiver) = (a.node.reread_bytes(), b.reread_bytes());

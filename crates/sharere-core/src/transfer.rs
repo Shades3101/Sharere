@@ -1219,8 +1219,9 @@ async fn receive_accepted(
 
     let saved = if has_files {
         let st = state.clone();
-        let root2 = root.clone();
-        tokio::task::spawn_blocking(move || finalize(&root2, &st.pdir, &st.entries))
+        // Each sending device gets its own folder in the download folder.
+        let dest = root.join(sanitize::device_folder(sender_name));
+        tokio::task::spawn_blocking(move || finalize(&dest, &st.pdir, &st.entries))
             .await?
             .map_err(|e| failed(format!("couldn't save the files: {e:#}")))?
     } else {
@@ -1441,6 +1442,7 @@ static FINALIZE: Mutex<()> = Mutex::new(());
 /// Never overwrites anything. Returns the final top-level paths.
 fn finalize(root: &Path, pdir: &Path, entries: &[Entry]) -> Result<Vec<PathBuf>> {
     let _g = FINALIZE.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     let mut mapping: HashMap<&str, String> = HashMap::new();
     let mut taken: HashSet<String> = HashSet::new();
     let mut tops = Vec::new();
@@ -1494,7 +1496,9 @@ fn finalize(root: &Path, pdir: &Path, entries: &[Entry]) -> Result<Vec<PathBuf>>
     if let Err(e) = std::fs::remove_dir_all(pdir) {
         warn!("couldn't remove {}: {e}", pdir.display());
     }
-    let _ = std::fs::remove_dir(root.join(PARTIAL_DIR)); // only if empty
+    if let Some(partials) = pdir.parent() {
+        let _ = std::fs::remove_dir(partials); // only if empty
+    }
     Ok(tops)
 }
 

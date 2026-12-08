@@ -1,11 +1,11 @@
 name: Build installers
 
-# Releases are started from master:
+# Releases are started from main:
 #
-#   gh workflow run release.yml --ref master -f version=0.2.3
+#   gh workflow run release.yml --ref main -f version=0.2.3
 #
 # The workflow checks the version, builds every installer and creates the
-# tag and the GitHub release at the commit it built. (Started from master,
+# tag and the GitHub release at the commit it built. (Started from main,
 # each release reuses the previous one's compiled dependencies: GitHub only
 # shares build caches within a branch, so caches made by tag builds were
 # never reused and every release compiled everything from scratch.)
@@ -40,7 +40,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
-          [ "$GITHUB_REF" = refs/heads/master ] || fail "Start releases from master (the build cache lives there)."
+          [ "$GITHUB_REF" = refs/heads/main ] || fail "Start releases from main (the build cache lives there)."
           cargo=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
           [ "$VERSION" = "$cargo" ] || fail "Version $VERSION does not match Cargo.toml ($cargo)."
           grep -q "^## \[$VERSION\]" CHANGELOG.md || fail "CHANGELOG.md has no section for $VERSION."

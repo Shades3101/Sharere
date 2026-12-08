@@ -153,11 +153,11 @@ To release:
 
 1. Set `version` in the workspace `Cargo.toml`, and move the changelog's
    *Unreleased* section under that version.
-2. Commit and push to `master`, then start the build:
-   `gh workflow run release.yml --ref master -f version=X.Y.Z`. It refuses a
+2. Commit and push to `main`, then start the build:
+   `gh workflow run release.yml --ref main -f version=X.Y.Z`. It refuses a
    version that doesn't match `Cargo.toml`, has no changelog section or was
    already released, then builds every installer and update file and creates
-   the `vX.Y.Z` tag and release. (Releases run from `master` so each one
+   the `vX.Y.Z` tag and release. (Releases run from `main` so each one
    reuses the previous one's compiled dependencies.)
 3. When it has finished, run `scripts/publish-release.sh vX.Y.Z`. It signs
    the update files, writes `latest.json` and publishes everything to the

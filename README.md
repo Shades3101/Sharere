@@ -203,10 +203,27 @@ To release:
    offer **Update and restart**.
 
 The apps only install updates signed with Sharere's update key. The key
-never leaves the computer that publishes: `~/.tauri/sharere-updater.key`
-and `~/.tauri/sharere-updater.password`, not in the repository and not on
-GitHub. **Keep a backup of both files**: without them, installed apps can't
-be updated automatically and need a manual reinstall.
+never leaves the computer that publishes: `~/.tauri/sharere-updater.key`,
+not in the repository and not on GitHub. Its password lives in the macOS
+Keychain, not in a file next to the key. Add it once (it asks for the
+password):
+
+```sh
+security add-generic-password -s sharere-updater-key-password -a sharere -w
+```
+
+`publish-release.sh` reads it from there. It still reads the old
+`~/.tauri/sharere-updater.password` file if the Keychain doesn't have it,
+with a warning: once the password is in the Keychain, delete that file.
+
+**Keep an offline backup of the key and its password**, for example both
+in a password manager: without them, installed apps can't be updated
+automatically and need a manual reinstall.
+
+The installers themselves can also be signed (a Developer ID for macOS, a
+code-signing certificate for Windows), so macOS and Windows stop warning on
+first install. The workflow is ready for it; see
+[docs/SIGNING.md](docs/SIGNING.md).
 
 ### Trying it with the command line
 

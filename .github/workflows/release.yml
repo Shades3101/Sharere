@@ -101,6 +101,75 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libssl-dev librsvg2-dev patchelf
+      # Installer signing (docs/SIGNING.md). Each step does nothing unless
+      # its secrets are set, so without them releases build as before:
+      # ad-hoc signed Mac apps and unsigned Windows files. Secrets reach
+      # only the steps that need them (GitHub doesn't allow secrets in if:).
+      - name: Signing setup (macOS)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        shell: bash
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "No Apple signing secrets: the app stays ad-hoc signed."
+            exit 0
+          fi
+          # A keychain of its own, deleted after the build ("Signing cleanup").
+          keychain="$RUNNER_TEMP/sharere-signing.keychain-db"
+          pass="${KEYCHAIN_PASSWORD:-$(openssl rand -hex 24)}"
+          cert="$RUNNER_TEMP/sharere-signing.p12"
+          trap 'rm -f "$cert"' EXIT
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$cert"
+          security create-keychain -p "$pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          security import "$cert" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$keychain" >/dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          security find-identity -v -p codesigning "$keychain" | grep -qF "$APPLE_SIGNING_IDENTITY" \
+            || { echo "::error::APPLE_SIGNING_IDENTITY is not in APPLE_CERTIFICATE."; exit 1; }
+          # The identity replaces "-" (ad-hoc) from tauri.conf.json.
+          jq -n --arg id "$APPLE_SIGNING_IDENTITY" '{bundle: {macOS: {signingIdentity: $id}}}' > "$RUNNER_TEMP/signing.json"
+          echo "SIGNING_CONFIG=$RUNNER_TEMP/signing.json" >> "$GITHUB_ENV"
+          echo "Signing with a Developer ID."
+      - name: Signing setup (Windows)
+        if: runner.os == 'Windows'
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          SSLCOM_USERNAME: ${{ secrets.SSLCOM_USERNAME }}
+        shell: bash
+        run: |
+          if [ -n "$AZURE_CLIENT_ID" ] && [ -n "$AZURE_SIGNING_ACCOUNT" ]; then
+            mode=azure
+            cargo install --locked artifact-signing-cli
+          elif [ -n "$SSLCOM_USERNAME" ]; then
+            mode=sslcom
+            # SSL.com's signing tool (it needs Java, which the runner has).
+            curl -fsSL -o "$RUNNER_TEMP/codesigntool.zip" https://www.ssl.com/download/codesigntool-for-windows/
+            mkdir "$RUNNER_TEMP/codesigntool"
+            unzip -q "$RUNNER_TEMP/codesigntool.zip" -d "$RUNNER_TEMP/codesigntool"
+            tool=$(find "$RUNNER_TEMP/codesigntool" -name CodeSignTool.bat | head -n1)
+            [ -n "$tool" ] || { echo "::error::CodeSignTool.bat not found in SSL.com's download."; exit 1; }
+            echo "CODESIGNTOOL_DIR=$(cygpath -w "$(dirname "$tool")")" >> "$GITHUB_ENV"
+          else
+            echo "No Windows signing secrets: the installer stays unsigned."
+            exit 0
+          fi
+          # Tauri runs this for the app, the installer and the uninstaller.
+          script=$(cygpath -w "$GITHUB_WORKSPACE/scripts/sign-windows.ps1")
+          jq -n --arg s "$script" \
+            '{bundle: {windows: {signCommand: {cmd: "pwsh", args: ["-NoProfile", "-NonInteractive", "-File", $s, "%1"]}}}}' \
+            > "$RUNNER_TEMP/signing.json"
+          echo "SIGNING_CONFIG=$(cygpath -w "$RUNNER_TEMP/signing.json")" >> "$GITHUB_ENV"
+          echo "WINDOWS_SIGNING=$mode" >> "$GITHUB_ENV"
+          echo "Signing with $mode."
       # The command-line tool is built in the same cargo run as the app.
       # Built separately, cargo used different features and settings and
       # recompiled ring, rustls and iroh (4-8 minutes per platform).
@@ -109,12 +178,72 @@ jobs:
         env:
           CI: "true"
           TARGET: ${{ matrix.target }}
+          # Used only when "Signing setup" found its secrets (SIGNING_CONFIG).
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ runner.os == 'macOS' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_API_ISSUER: ${{ runner.os == 'macOS' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_API_KEY: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_KEY_P8: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY_P8 || '' }}
+          AZURE_CLIENT_ID: ${{ runner.os == 'Windows' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ runner.os == 'Windows' && secrets.AZURE_CLIENT_SECRET || '' }}
+          AZURE_TENANT_ID: ${{ runner.os == 'Windows' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_SIGNING_ENDPOINT: ${{ runner.os == 'Windows' && secrets.AZURE_SIGNING_ENDPOINT || '' }}
+          AZURE_SIGNING_ACCOUNT: ${{ runner.os == 'Windows' && secrets.AZURE_SIGNING_ACCOUNT || '' }}
+          AZURE_SIGNING_PROFILE: ${{ runner.os == 'Windows' && secrets.AZURE_SIGNING_PROFILE || '' }}
+          SSLCOM_USERNAME: ${{ runner.os == 'Windows' && secrets.SSLCOM_USERNAME || '' }}
+          SSLCOM_PASSWORD: ${{ runner.os == 'Windows' && secrets.SSLCOM_PASSWORD || '' }}
+          SSLCOM_TOTP_SECRET: ${{ runner.os == 'Windows' && secrets.SSLCOM_TOTP_SECRET || '' }}
+          SSLCOM_CREDENTIAL_ID: ${{ runner.os == 'Windows' && secrets.SSLCOM_CREDENTIAL_ID || '' }}
         shell: bash
-        run: cargo tauri build --bundles ${{ matrix.bundles }} ${TARGET:+--target $TARGET} -- -p sharere-desktop -p sharere-cli
+        run: |
+          # An empty variable can still switch Tauri's signing or notarizing
+          # on, so drop every one with no secret behind it.
+          for v in APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8 \
+                   AZURE_CLIENT_ID AZURE_CLIENT_SECRET AZURE_TENANT_ID AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_PROFILE \
+                   SSLCOM_USERNAME SSLCOM_PASSWORD SSLCOM_TOTP_SECRET SSLCOM_CREDENTIAL_ID; do
+            [ -n "${!v}" ] || unset "$v"
+          done
+          config=()
+          if [ -n "${SIGNING_CONFIG:-}" ]; then
+            config=(--config "$SIGNING_CONFIG")
+            if [ "$RUNNER_OS" = macOS ]; then
+              # Notarization: an App Store Connect API key, else an Apple ID.
+              if [ -n "${APPLE_API_KEY_P8:-}" ] && [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+                export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY.p8"
+                trap 'rm -f "$APPLE_API_KEY_PATH"' EXIT
+                printf '%s' "$APPLE_API_KEY_P8" > "$APPLE_API_KEY_PATH"
+                unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+              elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+                unset APPLE_API_ISSUER APPLE_API_KEY
+              else
+                echo "::warning::No notarization secrets: the app is signed but not notarized."
+                unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_ISSUER APPLE_API_KEY
+              fi
+            fi
+          else
+            # Not signing: build exactly as before.
+            unset APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_ISSUER APPLE_API_KEY
+          fi
+          unset APPLE_API_KEY_P8
+          cargo tauri build --bundles ${{ matrix.bundles }} ${TARGET:+--target $TARGET} "${config[@]}" -- -p sharere-desktop -p sharere-cli
       - name: Collect files
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          # For signing the command-line tool (only with SIGNING_CONFIG).
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          AZURE_CLIENT_ID: ${{ runner.os == 'Windows' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ runner.os == 'Windows' && secrets.AZURE_CLIENT_SECRET || '' }}
+          AZURE_TENANT_ID: ${{ runner.os == 'Windows' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_SIGNING_ENDPOINT: ${{ runner.os == 'Windows' && secrets.AZURE_SIGNING_ENDPOINT || '' }}
+          AZURE_SIGNING_ACCOUNT: ${{ runner.os == 'Windows' && secrets.AZURE_SIGNING_ACCOUNT || '' }}
+          AZURE_SIGNING_PROFILE: ${{ runner.os == 'Windows' && secrets.AZURE_SIGNING_PROFILE || '' }}
+          SSLCOM_USERNAME: ${{ runner.os == 'Windows' && secrets.SSLCOM_USERNAME || '' }}
+          SSLCOM_PASSWORD: ${{ runner.os == 'Windows' && secrets.SSLCOM_PASSWORD || '' }}
+          SSLCOM_TOTP_SECRET: ${{ runner.os == 'Windows' && secrets.SSLCOM_TOTP_SECRET || '' }}
+          SSLCOM_CREDENTIAL_ID: ${{ runner.os == 'Windows' && secrets.SSLCOM_CREDENTIAL_ID || '' }}
         run: |
           mkdir out
           rel=target/${TARGET:+$TARGET/}release
@@ -126,13 +255,29 @@ jobs:
           if [ -d $b/macos/Sharere.app ]; then
             COPYFILE_DISABLE=1 tar -czf "out/Sharere-${{ matrix.platform }}.app.tar.gz" -C $b/macos Sharere.app
           fi
-          # The command-line tool, named per platform so the files don't clash.
+          # The command-line tool, signed like the app when signing is set up
+          # (on macOS signed only: Apple can't staple a bare program).
+          if [ -n "${SIGNING_CONFIG:-}" ] && [ -f $rel/sharere-cli.exe ]; then
+            pwsh -NoProfile -NonInteractive -File scripts/sign-windows.ps1 "$(cygpath -w $rel/sharere-cli.exe)"
+          elif [ -n "${SIGNING_CONFIG:-}" ] && [ "$RUNNER_OS" = macOS ]; then
+            codesign --force --timestamp --options runtime --keychain "$SIGNING_KEYCHAIN" \
+              --sign "$APPLE_SIGNING_IDENTITY" $rel/sharere-cli
+          fi
+          # Named per platform so the files don't clash.
           if [ -f $rel/sharere-cli.exe ]; then
             cp $rel/sharere-cli.exe "out/sharere-cli-${{ matrix.name }}.exe"
           else
             cp $rel/sharere-cli "out/sharere-cli-${{ matrix.name }}"
           fi
           ls -l out
+      - name: Signing cleanup
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP"/sharere-signing.p12 "$RUNNER_TEMP"/AuthKey_*.p8
       # Releases don't count against the account's artifact storage.
       - name: Attach to the release
         shell: bash

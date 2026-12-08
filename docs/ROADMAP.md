@@ -22,7 +22,7 @@ phone hotspot.
 - **Every desktop OS**: Windows, macOS and Linux.
 - **Resume**: interrupted transfers continue instead of starting over (done).
 - **Says why it's slow**: other apps using the network, weak Wi-Fi or a
-  congested network, measured on both computers (done, 0.3.0). Next:
+  congested network, measured on both computers (0.3.0). Next:
   prioritise Sharere's small acknowledgement packets on Wi-Fi, if a test
   shows it helps (Windows may ignore the setting on home PCs; macOS needs
   a change in iroh).
@@ -42,13 +42,14 @@ changes; a patch release (0.x.y) only fixes bugs.
 | Version | Contents |
 |---|---|
 | **0.1.0** (released) | Same Wi-Fi, pairing, files, folders, text, resume, Windows/macOS/Linux installers |
-| **0.2.0** Foundations | Protocol version check with a clear "update the other laptop" message, auto-update from GitHub releases, log file and "Copy diagnostics", ask for a device name on first launch |
-| **0.3.0** Feels native | Slow transfers say why (other apps using the network, weak Wi-Fi, a congested network) on both computers (done); Windows right-click "Send to", macOS Share menu / Finder item, Linux file-manager action; notifications with Open / Show in folder |
-| **0.4.0** AirDrop-style receiving | "Paired only / Everyone for 10 minutes / Off", Accept with previews, device icons |
-| **0.5.0** Better than AirDrop | Queue for offline devices, send to several devices, transfer history |
-| **0.6.0** | Shared clipboard (opt-in) |
-| **0.7.0** Phase 2 | Internet sharing through relays, pairing by QR code |
-| **0.8.0** | Phones through the browser (QR code) |
+| **0.2.0** (released) Foundations | Protocol version check with a clear "update the other laptop" message, auto-update from GitHub releases, log file and "Copy diagnostics", ask for a device name on first launch |
+| **0.3.0** (released) Says why it's slow | Slow transfers say why (other apps using the network, weak Wi-Fi, a congested network) on both computers; resuming doesn't re-read what was already checked; gone devices leave Nearby |
+| **0.4.0** Feels native | Windows right-click "Send to", macOS Share menu / Finder item, Linux file-manager action; notifications with Open / Show in folder |
+| **0.5.0** AirDrop-style receiving | "Paired only / Everyone for 10 minutes / Off", Accept with previews, device icons |
+| **0.6.0** Better than AirDrop | Queue for offline devices, send to several devices, transfer history |
+| **0.7.0** | Shared clipboard (opt-in) |
+| **0.8.0** Phase 2 | Internet sharing through relays, pairing by QR code |
+| **0.9.0** | Phones through the browser (QR code) |
 | **1.0.0** | Signed and notarized installers, a stable protocol promise, full docs |
 
 ## Versioning rules

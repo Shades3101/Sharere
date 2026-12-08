@@ -7,6 +7,8 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
 ### Added
 - A slow transfer says why, under its progress bar, and what helps: other
   apps on either computer using the network heavily (a torrent, say), a
@@ -131,7 +133,8 @@ First release: sharing between your own laptops on the same network.
 - Bug check before release: 6 review rounds, fuzzing, stress and property
   tests, dependency scan. See [docs/BUGCHECK.md](docs/BUGCHECK.md).
 
-[Unreleased]: https://github.com/Shades3101/Sharere/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/Shades3101/Sharere/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Shades3101/Sharere/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/Shades3101/Sharere/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Shades3101/Sharere/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Shades3101/Sharere/compare/v0.1.0...v0.2.0

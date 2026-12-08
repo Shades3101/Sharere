@@ -1,35 +1,52 @@
 name: Build installers
 
-# Run manually from the Actions tab, or by pushing a tag like v0.1.0.
+# Releases are started from master:
+#
+#   gh workflow run release.yml --ref master -f version=0.2.3
+#
+# The workflow checks the version, builds every installer and creates the
+# tag and the GitHub release at the commit it built. (Started from master,
+# each release reuses the previous one's compiled dependencies: GitHub only
+# shares build caches within a branch, so caches made by tag builds were
+# never reused and every release compiled everything from scratch.)
 on:
   workflow_dispatch:
-  push:
-    tags: ["v*"]
+    inputs:
+      version:
+        description: "Version to release, e.g. 0.2.3 (must match Cargo.toml and have a CHANGELOG section)"
+        required: true
+
+# One release at a time.
+concurrency: release
 
 env:
   CARGO_TERM_COLOR: always
+  VERSION: ${{ inputs.version }}
 
 permissions:
-  # To attach the installers to the GitHub release of a tag.
+  # To create the tag and the release and attach the installers.
   contents: write
 
 jobs:
-  # A tag must match the version in Cargo.toml (semantic versioning: one
-  # version for the app, the CLI and the installers).
+  # Semantic versioning: one version for the app, the CLI and the
+  # installers, taken from Cargo.toml.
   check-version:
-    name: Tag matches Cargo.toml
+    name: Version check
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Compare
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
-            exit 1
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_REF" = refs/heads/master ] || fail "Start releases from master (the build cache lives there)."
+          cargo=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+          [ "$VERSION" = "$cargo" ] || fail "Version $VERSION does not match Cargo.toml ($cargo)."
+          grep -q "^## \[$VERSION\]" CHANGELOG.md || fail "CHANGELOG.md has no section for $VERSION."
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+            fail "v$VERSION already exists."
           fi
-          grep -q "^## \[$version\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
 
   bundle:
     name: Bundle (${{ matrix.name }})
@@ -47,8 +64,11 @@ jobs:
             os: macos-latest
             bundles: app,dmg
             platform: darwin-aarch64
+          # Built on Apple silicon for Intel: GitHub's Intel Macs took about
+          # 20 minutes for what Apple silicon builds in 5-7.
           - name: macos-intel
-            os: macos-15-intel
+            os: macos-latest
+            target: x86_64-apple-darwin
             bundles: app,dmg
             platform: darwin-x86_64
           - name: linux
@@ -59,7 +79,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Both Mac builds run on the same kind of machine.
+          key: ${{ matrix.name }}
       - uses: taiki-e/install-action@v2
         with:
           tool: tauri-cli@2.13.0
@@ -68,18 +93,24 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libssl-dev librsvg2-dev patchelf
+      # The command-line tool is built in the same cargo run as the app.
+      # Built separately, cargo used different features and settings and
+      # recompiled ring, rustls and iroh (4-8 minutes per platform).
       - name: Build
         working-directory: apps/desktop/src-tauri
         env:
           CI: "true"
-        run: cargo tauri build --bundles ${{ matrix.bundles }}
-      - name: Command-line tool
-        run: cargo build --release -p sharere-cli
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: cargo tauri build --bundles ${{ matrix.bundles }} ${TARGET:+--target $TARGET} -- -p sharere-desktop -p sharere-cli
       - name: Collect files
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           mkdir out
-          b=target/release/bundle
+          rel=target/${TARGET:+$TARGET/}release
+          b=$rel/bundle
           cp $b/nsis/*.exe $b/dmg/*.dmg $b/deb/*.deb $b/appimage/*.AppImage out/ 2>/dev/null || true
           # macOS update file: the app, packed. (Windows and Linux update
           # with the installer / AppImage itself.) Signed later, on the
@@ -88,26 +119,25 @@ jobs:
             COPYFILE_DISABLE=1 tar -czf "out/Sharere-${{ matrix.platform }}.app.tar.gz" -C $b/macos Sharere.app
           fi
           # The command-line tool, named per platform so the files don't clash.
-          if [ -f target/release/sharere-cli.exe ]; then
-            cp target/release/sharere-cli.exe "out/sharere-cli-${{ matrix.name }}.exe"
+          if [ -f $rel/sharere-cli.exe ]; then
+            cp $rel/sharere-cli.exe "out/sharere-cli-${{ matrix.name }}.exe"
           else
-            cp target/release/sharere-cli "out/sharere-cli-${{ matrix.name }}"
+            cp $rel/sharere-cli "out/sharere-cli-${{ matrix.name }}"
           fi
           ls -l out
-      # A tag (v0.1.0): attach the files to that tag's GitHub release. Releases
-      # don't count against the account's artifact storage.
+      # Releases don't count against the account's artifact storage.
       - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="$GITHUB_REF_NAME"
+          tag="v$VERSION"
           # Release notes: this version's section of CHANGELOG.md.
-          awk -v v="${tag#v}" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} /^\[[^]]+\]: / {next} on' CHANGELOG.md > notes.md
-          # The four jobs race to create it; whoever is second just uploads.
+          awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} /^\[[^]]+\]: / {next} on' CHANGELOG.md > notes.md
+          # The four jobs race to create it (with its tag, at the commit that
+          # was built); whoever is second just uploads.
           gh release view "$tag" >/dev/null 2>&1 \
-            || gh release create "$tag" --title "Sharere $tag" --notes-file notes.md \
+            || gh release create "$tag" --target "$GITHUB_SHA" --title "Sharere $tag" --notes-file notes.md \
             || sleep 10
           # GitHub's API sometimes times out (v0.2.1's Intel Mac upload did).
           for try in 1 2 3 4 5; do
@@ -116,10 +146,3 @@ jobs:
             sleep $((try * 15))
           done
           exit 1
-      # Run by hand from the Actions tab: keep the files as a workflow artifact.
-      - uses: actions/upload-artifact@v7
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        with:
-          name: sharere-${{ matrix.name }}
-          if-no-files-found: error
-          path: out/*

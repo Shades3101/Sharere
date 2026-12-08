@@ -3,6 +3,7 @@
 
 pub mod bench;
 pub mod events;
+mod hashmemo;
 pub mod hello;
 pub mod identity;
 pub mod node;

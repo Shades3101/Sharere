@@ -29,6 +29,7 @@ use tracing::{debug, warn};
 
 use crate::{
     events::{Direction, Event, TransferInfo},
+    hashmemo::{self, SaveOnExit, Stamp},
     hello::clean_name,
     node::AcceptMode,
     proto::{
@@ -47,7 +48,7 @@ pub const PARTIAL_DIR: &str = ".partial";
 /// Keep this much disk space free after a transfer.
 const DISK_MARGIN: u64 = 64 * 1024 * 1024;
 /// After the connection drops, a send keeps reconnecting until no data has
-/// moved for this long. (Wi-Fi can vanish for minutes: a laptop's adapter
+/// moved, and the other device hasn't answered, for this long. (Wi-Fi can vanish for minutes: a laptop's adapter
 /// changing power mode, roaming, a microwave.)
 const RECONNECT_PATIENCE: Duration = Duration::from_secs(10 * 60);
 /// Longest pause between reconnection attempts.
@@ -329,6 +330,18 @@ fn connection_lost(conn: &Connection) -> bool {
     }
 }
 
+/// Whether a send should stop reconnecting: no data has moved since
+/// `moved_at` and the receiver hasn't answered since `heard_at`, for
+/// [`RECONNECT_PATIENCE`].
+pub fn out_of_patience(
+    moved_at: std::time::Instant,
+    heard_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    let last = heard_at.map_or(moved_at, |h| h.max(moved_at));
+    now.saturating_duration_since(last) >= RECONNECT_PATIENCE
+}
+
 /// Pause before reconnection attempt `attempt + 1`: 1, 2, 4, 8, 16, then
 /// 20 seconds.
 pub fn reconnect_pause(attempt: u32) -> Duration {
@@ -417,11 +430,14 @@ pub async fn send(
     let sources = Arc::new(selection.sources);
 
     let mut attempt = 0;
-    // Patience is counted from the last time the receiver had more data.
+    // Patience is counted from the last time the receiver had more data or
+    // answered: a busy receiver (re-checking gigabytes on a swamped disk)
+    // must not use it up while it's still there.
     let (mut best, mut moved_at) = (0u64, std::time::Instant::now());
+    let heard = Mutex::new(None);
     let result = loop {
         attempt += 1;
-        let attempt_fut = send_once(endpoint, shared, resolve(), &offer, &sources, &progress, attempt);
+        let attempt_fut = send_once(endpoint, shared, resolve(), &offer, &sources, &progress, &heard, attempt);
         let r = tokio::select! {
             r = attempt_fut => r,
             _ = cancel.wait() => Err(TransferError::Cancelled.into()),
@@ -436,7 +452,7 @@ pub async fn send(
                 if done > best {
                     (best, moved_at) = (done, std::time::Instant::now());
                 }
-                if moved_at.elapsed() >= RECONNECT_PATIENCE {
+                if out_of_patience(moved_at, *heard.lock().unwrap(), std::time::Instant::now()) {
                     break Err(e.context("the connection was lost and couldn't be restored"));
                 }
                 warn!(id = %idhex, attempt, done, "send interrupted, reconnecting: {e:#}");
@@ -452,6 +468,14 @@ pub async fn send(
     log_outcome("sent", &idhex, &result, total, started);
     drop(ticker);
     shared.end(&id);
+    // Keep what was checked for a "Try again", unless it's over for good.
+    let over = match &result {
+        Ok(()) => true,
+        Err(e) => matches!(e.downcast_ref(), Some(TransferError::Cancelled | TransferError::Declined(_))),
+    };
+    if over {
+        shared.memo.forget(peer, &id);
+    }
     match &result {
         Ok(()) => {
             shared.emit(Event::Progress { id: idhex.clone(), done: total, total });
@@ -466,6 +490,7 @@ pub async fn send(
     result.map(|()| id)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_once(
     endpoint: &Endpoint,
     shared: &Arc<Shared>,
@@ -473,6 +498,7 @@ async fn send_once(
     offer: &Offer,
     sources: &Arc<Vec<Option<PathBuf>>>,
     progress: &Arc<AtomicU64>,
+    heard: &Mutex<Option<std::time::Instant>>,
     attempt: u32,
 ) -> Result<()> {
     let id = offer.transfer_id;
@@ -490,7 +516,7 @@ async fn send_once(
         bail!("connected to the wrong device");
     }
     shared.set_conn(id, &conn);
-    let res = send_on(shared, &conn, offer, sources, progress).await;
+    let res = send_on(shared, &conn, offer, sources, progress, heard).await;
     match &res {
         Ok(()) => conn.close(close::OK.into(), b"done"),
         Err(_) if peer_cancelled(&conn) => return Err(TransferError::Cancelled.into()),
@@ -512,6 +538,7 @@ async fn send_on(
     offer: &Offer,
     sources: &Arc<Vec<Option<PathBuf>>>,
     progress: &Arc<AtomicU64>,
+    heard: &Mutex<Option<std::time::Instant>>,
 ) -> Result<()> {
     let (mut ctl_s, mut ctl_r) = conn.open_bi().await?;
     wire::write_frame(&mut ctl_s, offer).await?;
@@ -521,6 +548,7 @@ async fn send_on(
         Reply::Completed => return Ok(()),
         Reply::Accept { offsets } => offsets,
     };
+    *heard.lock().unwrap() = Some(std::time::Instant::now());
     let entries = Arc::new(offer.entries.clone());
     if offsets.len() != entries.len() || offsets.iter().zip(entries.iter()).any(|(o, e)| *o > e.size()) {
         return Err(failed("the other device sent an invalid reply"));
@@ -535,6 +563,8 @@ async fn send_on(
     let mut set = JoinSet::new();
     for _ in 0..workers {
         set.spawn(send_worker(
+            shared.clone(),
+            offer.transfer_id,
             conn.clone(),
             queue.clone(),
             entries.clone(),
@@ -555,34 +585,42 @@ async fn send_on(
     let (forced, every) = slow_settings(shared);
     let mut watcher = slow::Watcher::new(conn, progress.clone(), total, false, forced);
     let mut looks = looks(every);
-    loop {
-        tokio::select! {
-            r = set.join_next() => match r {
-                None => break,
-                Some(r) => {
-                    if let Err(e) = r.context("send worker panicked")? {
-                        if e.downcast_ref::<TransferError>().is_none() {
-                            let o = tokio::time::timeout(Duration::from_secs(2), said.outcome(&mut hints)).await;
-                            if let Ok(Ok(Outcome::Failed { reason })) = o {
-                                return Err(reported(&reason));
+    let sent: Result<()> = async {
+        loop {
+            tokio::select! {
+                r = set.join_next() => match r {
+                    None => break,
+                    Some(r) => {
+                        if let Err(e) = r.context("send worker panicked")? {
+                            if e.downcast_ref::<TransferError>().is_none() {
+                                let o = tokio::time::timeout(Duration::from_secs(2), said.outcome(&mut hints)).await;
+                                if let Ok(Ok(Outcome::Failed { reason })) = o {
+                                    return Err(reported(&reason));
+                                }
                             }
+                            return Err(e);
                         }
-                        return Err(e);
                     }
-                }
-            },
-            o = said.next() => match o? {
-                Outcome::Hint(h) => hints.there(h),
-                Outcome::Failed { reason } => return Err(reported(&reason)),
-                Outcome::Ok => return Err(failed("the other device ended the transfer early")),
-            },
-            _ = looks.tick() => {
-                if let Some(h) = watcher.look().await {
-                    hints.here(h);
+                },
+                o = said.next() => match o? {
+                    Outcome::Hint(h) => hints.there(h),
+                    Outcome::Failed { reason } => return Err(reported(&reason)),
+                    Outcome::Ok => return Err(failed("the other device ended the transfer early")),
+                },
+                _ = looks.tick() => {
+                    if let Some(h) = watcher.look().await {
+                        hints.here(h);
+                    }
                 }
             }
         }
+        Ok(())
     }
+    .await;
+    // Stopped workers note how far they checked (`hashmemo`) before the
+    // next attempt starts.
+    set.shutdown().await;
+    sent?;
     wire::write_frame(&mut ctl_s, &Done { files: file_count }).await?;
     ctl_s.finish()?;
     match said.outcome(&mut hints).await? {
@@ -684,7 +722,10 @@ fn looks(every: Duration) -> tokio::time::Interval {
     i
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_worker(
+    shared: Arc<Shared>,
+    id: TransferId,
     conn: Connection,
     queue: Arc<Mutex<VecDeque<usize>>>,
     entries: Arc<Vec<Entry>>,
@@ -708,9 +749,15 @@ async fn send_worker(
         let mut f =
             tokio::fs::File::open(path).await.map_err(|e| failed(format!("can't read {}: {e}", path.display())))?;
         let read_err = |e: std::io::Error| failed(format!("reading {}: {e}", path.display()));
-        let mut hasher = blake3::Hasher::new();
-        // Hash the part the receiver already has.
-        let mut left = offset;
+        // Hash the part the receiver already has: from where this app got
+        // to in an earlier attempt, if it can (see `hashmemo`).
+        let key = hashmemo::Key { peer: conn.remote_id(), id, index: i as u32, sending: true };
+        let (from, mut hasher) =
+            shared.memo.resume(key, offset, Stamp::of(path)).unwrap_or_else(|| (0, blake3::Hasher::new()));
+        let mut keep = SaveOnExit::new(&shared.memo, key, path);
+        f.seek(SeekFrom::Start(from)).await.map_err(read_err)?;
+        shared.memo.note_reread(offset - from);
+        let mut left = offset - from;
         while left > 0 {
             let want = left.min(CHUNK as u64) as usize;
             let n = f.read(&mut buf[..want]).await.map_err(read_err)?;
@@ -720,8 +767,10 @@ async fn send_worker(
             hasher.update(&buf[..n]);
             left -= n as u64;
         }
+        keep.notes.note(offset, &hasher);
         wire::write_frame(s, &FileHeader { index: i as u32, offset, len: size - offset }).await?;
         let mut left = size - offset;
+        let (mut pos, mut noted) = (offset, offset);
         while left > 0 {
             let want = left.min(CHUNK as u64) as usize;
             let n = f.read(&mut buf[..want]).await.map_err(read_err)?;
@@ -732,7 +781,13 @@ async fn send_worker(
             s.write_all(&buf[..n]).await?;
             progress.fetch_add(n as u64, Ordering::Relaxed);
             left -= n as u64;
+            pos += n as u64;
+            if pos - noted >= hashmemo::EVERY {
+                keep.notes.note(pos, &hasher);
+                noted = pos;
+            }
         }
+        keep.notes.note(size, &hasher);
         // The file must not have grown or been rewritten while we read it,
         // or the receiver would get a mix of old and new contents.
         if f.read(&mut buf[..1]).await.map_err(read_err)? != 0 {
@@ -925,6 +980,7 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
     }
     match &res {
         Ok(saved) => {
+            shared.memo.forget(peer, &id);
             shared.forget_accepted(peer, id);
             shared.mark_completed(peer, id, digest, saved.clone());
             shared.emit(Event::Progress { id: idhex.clone(), done: total, total });
@@ -933,6 +989,7 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
         // A newer attempt of this transfer took over; it reports the result.
         Err(_) if superseded => {}
         Err(_) if cancelled => {
+            shared.memo.forget(peer, &id);
             shared.forget_accepted(peer, id);
             remove_partial(&root, &peer, &id).await;
             shared.emit(Event::Cancelled { id: idhex });
@@ -965,6 +1022,9 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
 }
 
 struct RecvState {
+    shared: Arc<Shared>,
+    peer: EndpointId,
+    id: TransferId,
     entries: Vec<Entry>,
     offsets: Vec<u64>,
     pdir: PathBuf,
@@ -1036,6 +1096,9 @@ async fn receive_accepted(
     // Senders from 0.3 on want to hear why the transfer is slow here.
     let tell_sender = offer.features & features::HINTS != 0;
     let state = Arc::new(RecvState {
+        shared: shared.clone(),
+        peer,
+        id,
         pdir: pdir.clone(),
         entries: offer.entries,
         offsets,
@@ -1053,6 +1116,7 @@ async fn receive_accepted(
     let (forced, every) = slow_settings(shared);
     let mut watcher = slow::Watcher::new(conn, progress.clone(), total, true, forced);
     let mut looks = looks(every);
+    let received: Result<()> = async {
     while done.is_none() || completed < files_total {
         tokio::select! {
             uni = conn.accept_uni() => {
@@ -1081,6 +1145,12 @@ async fn receive_accepted(
             }
         }
     }
+        Ok(())
+    }
+    .await;
+    // As on the sending side: let stopped workers note their progress.
+    set.shutdown().await;
+    received?;
     drop(hints);
     if done.is_some_and(|d| d.files != files_total as u64) {
         bail!("the sender reported a different number of files");
@@ -1231,6 +1301,10 @@ async fn recv_stream(state: Arc<RecvState>, mut uni: RecvStream) -> Result<usize
             bail!("peer sent an invalid header for {}", entry.path);
         }
         let part = state.pdir.join(format!("{i}.part"));
+        // What this app already checked of the part, if the file is just as
+        // the earlier attempt left it (looked at before opening it).
+        let key = hashmemo::Key { peer: state.peer, id: state.id, index: i as u32, sending: false };
+        let resume = if h.offset > 0 { state.shared.memo.resume(key, h.offset, Stamp::of(&part)) } else { None };
         let mut f = tokio::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1240,11 +1314,13 @@ async fn recv_stream(state: Arc<RecvState>, mut uni: RecvStream) -> Result<usize
             .await
             .with_context(|| format!("opening {}", part.display()))?;
         f.set_len(h.offset).await?;
-        let mut hasher = blake3::Hasher::new();
-        if h.offset > 0 {
+        let (from, mut hasher) = resume.unwrap_or_else(|| (0, blake3::Hasher::new()));
+        let mut keep = SaveOnExit::new(&state.shared.memo, key, &part);
+        if h.offset > from {
+            state.shared.memo.note_reread(h.offset - from);
             let mut buf = vec![0u8; CHUNK];
-            f.seek(SeekFrom::Start(0)).await?;
-            let mut left = h.offset;
+            f.seek(SeekFrom::Start(from)).await?;
+            let mut left = h.offset - from;
             while left > 0 {
                 let want = left.min(CHUNK as u64) as usize;
                 let n = f.read(&mut buf[..want]).await?;
@@ -1255,9 +1331,11 @@ async fn recv_stream(state: Arc<RecvState>, mut uni: RecvStream) -> Result<usize
                 left -= n as u64;
             }
         }
+        keep.notes.note(h.offset, &hasher);
         f.seek(SeekFrom::Start(h.offset)).await?;
         let mut w = BufWriter::with_capacity(CHUNK, f);
         let mut left = h.len;
+        let (mut pos, mut noted) = (h.offset, h.offset);
         while left > 0 {
             let want = left.min(CHUNK as u64) as usize;
             let chunk = uni
@@ -1268,8 +1346,16 @@ async fn recv_stream(state: Arc<RecvState>, mut uni: RecvStream) -> Result<usize
             w.write_all(&chunk).await?;
             state.progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
             left -= chunk.len() as u64;
+            pos += chunk.len() as u64;
+            if pos - noted >= hashmemo::EVERY {
+                // Noted only once the bytes are in the file.
+                w.flush().await?;
+                keep.notes.note(pos, &hasher);
+                noted = pos;
+            }
         }
         w.flush().await?;
+        keep.notes.note(size, &hasher);
         let mut expected = [0u8; 32];
         uni.read_exact(&mut expected).await.context("reading file checksum")?;
         if *hasher.finalize().as_bytes() != expected {

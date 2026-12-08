@@ -17,6 +17,17 @@ All notable changes to Sharere are recorded here. The format follows
   "Other apps on Acer are using the network (1.3 MB/s)…" on the computer
   you sent from. `sharere-cli` prints the same.
 
+### Fixed
+- Resuming after a dropped connection re-read everything already sent
+  and received (both sides hash the whole file) before any new data
+  moved: gigabytes, which on a busy computer took many minutes. Both
+  sides now remember how far they had checked (every 64 MB) while the app
+  keeps running, and read only the rest. A file changed in between, or a
+  restart, still means reading it in full.
+- A send gave up for good when a reconnect attempt hung on a busy
+  receiver for 10 minutes, without trying again. The 10 minutes now count
+  from the last time the receiver answered or data moved.
+
 ### Security
 - serde_json 1.0.157 (RUSTSEC-2026-0649, -0650, -0659: crafted JSON could
   overflow the stack or skip validation). Sharere only parses JSON it wrote

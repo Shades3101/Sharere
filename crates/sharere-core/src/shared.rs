@@ -132,6 +132,8 @@ pub struct Shared {
     /// Consecutive pairing handshakes abandoned before the reveal, used to
     /// slow down code-guessing attempts.
     pub pairing_aborts: Mutex<u32>,
+    /// How far files of interrupted transfers were checked (see `hashmemo`).
+    pub memo: crate::hashmemo::HashMemo,
 }
 
 impl Shared {
@@ -158,6 +160,7 @@ impl Shared {
             pending_pairs: Mutex::new(HashMap::new()),
             pairing_busy: tokio::sync::Mutex::new(()),
             pairing_aborts: Mutex::new(0),
+            memo: Default::default(),
         })
     }
 

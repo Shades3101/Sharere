@@ -12,6 +12,10 @@ use sharere_core::{
     wire, AcceptMode, Event, Node, NodeConfig, TransferError,
 };
 
+/// Tests that move hundreds of MB take turns, so they don't slow the
+/// others past their time limits.
+static HEAVY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Peer {
     node: Node,
     dl: PathBuf,
@@ -427,8 +431,10 @@ async fn cancel_while_connecting_stops_the_send() {
     let an = a.node.clone();
     tokio::spawn(async move {
         while let Ok(e) = ev.recv().await {
+            // Cancel at once: under load, connecting to the stopped device
+            // sometimes fails within a few hundred ms. (With the old bug the
+            // cancel was ignored until connecting gave up, after 10 s.)
             if let Event::Started { transfer } = e {
-                tokio::time::sleep(Duration::from_millis(300)).await;
                 assert!(an.cancel(&transfer.id), "cancel must find the transfer while it connects");
                 return;
             }
@@ -1130,6 +1136,7 @@ fn reconnect_pauses_grow() {
 /// and resumes once the receiver is back.
 #[tokio::test]
 async fn send_survives_the_receiver_vanishing_for_a_while() {
+    let _heavy = HEAVY.lock().await;
     let a = peer("A", AcceptMode::Auto).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = || {
@@ -1247,5 +1254,148 @@ async fn receiver_explains_a_slow_transfer_to_the_sender() {
     assert!(matches!(reply, Reply::Accept { .. }), "{reply:?}");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(finish_by_hand(&conn, &mut s, &mut r, b"old").await, proto::Outcome::Ok);
+    b.shutdown().await;
+}
+
+#[test]
+fn patience_counts_from_the_last_sign_of_life() {
+    use std::time::Instant;
+    let t0 = Instant::now();
+    let min = |m: u64| Duration::from_secs(m * 60);
+    // Nothing moved for 11 minutes, never answered: give up.
+    assert!(transfer::out_of_patience(t0, None, t0 + min(11)));
+    // It answered 2 minutes ago (busy re-checking its disk): keep trying.
+    assert!(!transfer::out_of_patience(t0, Some(t0 + min(9)), t0 + min(11)));
+    assert!(!transfer::out_of_patience(t0, None, t0 + min(9)));
+}
+
+/// 0.3: after a dropped connection the receiver doesn't read again what it
+/// already checked (only the bit after its last note, every 64 MB), and a
+/// partial file changed in between is still caught.
+#[tokio::test]
+async fn resume_after_a_drop_doesnt_reread_the_received_part() {
+    let _heavy = HEAVY.lock().await;
+    const MB: u64 = 1024 * 1024;
+    let b = peer("B", AcceptMode::Auto).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = || {
+        let mut c = NodeConfig::new(dir.path().join("data"));
+        c.device_name = "A".into();
+        c.download_dir = dir.path().join("dl");
+        c
+    };
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("big.bin");
+    let data = pattern(128 * MB as usize, 7);
+    write(&file, &data);
+    let mut bev = b.node.events();
+    let a = Node::start(cfg()).await.unwrap();
+    pair_up(&a, &b.node).await;
+    a.shutdown().await;
+    drop(a);
+
+    // A sends transfer `id` until B has `upto` bytes, then quits.
+    let send_until = |id: proto::TransferId, upto: u64| {
+        let (cfg, file, bid) = (cfg(), file.clone(), b.node.id());
+        async move {
+            let a = Node::start(cfg).await.unwrap();
+            let sel = transfer::collect(&[file]).unwrap();
+            let an = a.clone();
+            let send = tokio::spawn(async move { an.send_selection_with_id(bid, sel, None, Some(id)).await });
+            (a, send, upto)
+        }
+    };
+    let finish = |id: proto::TransferId| {
+        let (cfg, file, bid) = (cfg(), file.clone(), b.node.id());
+        async move {
+            let a = Node::start(cfg).await.unwrap();
+            let sel = transfer::collect(&[file]).unwrap();
+            let r = tokio::time::timeout(T, a.send_selection_with_id(bid, sel, None, Some(id))).await.unwrap();
+            a.shutdown().await;
+            r
+        }
+    };
+
+    for (id, upto, tamper) in [([4u8; 16], 100 * MB, false), ([5u8; 16], 80 * MB, true)] {
+        let (a, send, upto) = send_until(id, upto).await;
+        link(&a, &b.node);
+        let hex = proto::hex(&id);
+        next_event(&mut bev, |e| {
+            matches!(e, Event::Progress { ref id, done, .. } if *id == hex && done >= upto).then_some(())
+        })
+        .await;
+        a.shutdown().await;
+        send.abort();
+        next_event(&mut bev, |e| matches!(e, Event::Interrupted { ref id, .. } if *id == hex).then_some(())).await;
+        let part = partial_dir(&b.dl, &a.id(), &id).join("0.part");
+        let have = std::fs::metadata(&part).unwrap().len();
+        drop(a);
+        if tamper {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            use std::io::{Seek, Write};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&part).unwrap();
+            f.seek(std::io::SeekFrom::Start(10)).unwrap();
+            f.write_all(b"X").unwrap();
+        }
+        let before = b.node.reread_bytes();
+        let r = finish(id).await;
+        let reread = b.node.reread_bytes() - before;
+        if tamper {
+            // The notes don't apply to a changed file: read in full, damage caught.
+            let err = r.unwrap_err();
+            assert!(format!("{err:#}").contains("corrupted"), "{err:#}");
+            assert!(reread >= have, "read {reread} again, less than the whole {have}");
+        } else {
+            r.expect("resumes and completes");
+            assert!(have > 64 * MB, "kept {have}");
+            // Read again only from a note (at 64 MB, or the start of an
+            // attempt that resumed by itself), never the whole part. Exact
+            // figures vary: debug builds under load reconnect now and then.
+            assert!(reread < have / 2, "read {reread} again of {have}");
+            assert_eq!(std::fs::read(b.dl.join("big.bin")).unwrap(), data);
+        }
+    }
+}
+
+/// 0.3: the sender doesn't read the part it already sent again either,
+/// when the receiver comes back after a restart.
+#[tokio::test]
+async fn sender_resumes_without_rereading() {
+    let _heavy = HEAVY.lock().await;
+    let a = peer("A", AcceptMode::Auto).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = || {
+        let mut c = NodeConfig::new(dir.path().join("data"));
+        c.device_name = "B".into();
+        c.download_dir = dir.path().join("dl");
+        c
+    };
+    let b = Node::start(cfg()).await.unwrap();
+    pair_up(&a.node, &b).await;
+    let src = tempfile::tempdir().unwrap();
+    let data = pattern(128 * 1024 * 1024, 3);
+    write(&src.path().join("big.bin"), &data);
+
+    let mut events = b.events();
+    let (an, bid, f) = (a.node.clone(), b.id(), src.path().join("big.bin"));
+    let send = tokio::spawn(async move { an.send_paths(bid, &[f]).await });
+    loop {
+        if let Event::Progress { done, .. } = events.recv().await.unwrap() {
+            if done > 100 * 1024 * 1024 {
+                break;
+            }
+        }
+    }
+    b.shutdown().await;
+    drop(b);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let b = Node::start(cfg()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(120), send).await.unwrap().unwrap().expect("resumes and completes");
+    assert_eq!(std::fs::read(dir.path().join("dl/big.bin")).unwrap(), data);
+    // The receiver restarted, so it read its part in full; the sender only
+    // from its latest notes (possibly over more than one resume).
+    let (sender, receiver) = (a.node.reread_bytes(), b.reread_bytes());
+    assert!(receiver > 90 * 1024 * 1024, "receiver read {receiver} again");
+    assert!(sender < receiver, "sender read {sender} bytes again, receiver {receiver}");
     b.shutdown().await;
 }

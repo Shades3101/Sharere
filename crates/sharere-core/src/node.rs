@@ -439,6 +439,12 @@ impl Node {
         self.inner.shared.pending_offers()
     }
 
+    /// Bytes read again to rebuild checksums when transfers resumed (tests).
+    #[doc(hidden)]
+    pub fn reread_bytes(&self) -> u64 {
+        self.inner.shared.memo.reread()
+    }
+
     /// Live device list: paired devices plus nearby unpaired ones.
     pub fn devices(&self) -> watch::Receiver<DeviceMap> {
         self.inner.devices_tx.subscribe()

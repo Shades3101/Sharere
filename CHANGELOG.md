@@ -17,6 +17,11 @@ All notable changes to Sharere are recorded here. The format follows
   "Other apps on Acer are using the network (1.3 MB/s)…" on the computer
   you sent from. `sharere-cli` prints the same.
 
+### Security
+- serde_json 1.0.157 (RUSTSEC-2026-0649, -0650, -0659: crafted JSON could
+  overflow the stack or skip validation). Sharere only parses JSON it wrote
+  itself (settings, the window's messages), so this was low risk.
+
 ### Changed
 - Protocol: offers carry a `features` field and receivers may send
   `Outcome::Hint` messages during a transfer, only to senders that list

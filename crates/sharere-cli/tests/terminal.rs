@@ -15,6 +15,14 @@ use std::{
 
 use sharere_core::{EndpointId, Event, Node, NodeConfig};
 
+/// Test devices join their own discovery group, so they never show up in
+/// real Sharere apps on this network.
+fn test_config(data_dir: std::path::PathBuf) -> NodeConfig {
+    let mut c = NodeConfig::new(data_dir);
+    c.mdns_service = sharere_core::node::TEST_MDNS_SERVICE.into();
+    c
+}
+
 const T: Duration = Duration::from_secs(30);
 
 /// Everything the terminal has shown so far.
@@ -60,6 +68,8 @@ fn shell(programs: File, script: &str, env: &[(&str, &Path)]) -> Child {
     let mut cmd = Command::new("bash");
     cmd.args(["--norc", "--noprofile", "-i", "-c", script])
         .env("HISTFILE", "/dev/null")
+        // Keep the test's devices out of real apps on this network.
+        .env("SHARERE_MDNS_SERVICE", sharere_core::node::TEST_MDNS_SERVICE)
         .env("BASH_SILENCE_DEPRECATION_WARNING", "1")
         .stdin(Stdio::from(programs.try_clone().unwrap()))
         .stdout(Stdio::from(programs.try_clone().unwrap()))
@@ -173,7 +183,7 @@ async fn answer_after_fg(script: &str, suspend: bool) {
 
     // Another laptop asks to pair and confirms its side at once.
     let other_dir = tempfile::tempdir().unwrap();
-    let mut c = NodeConfig::new(other_dir.path().join("data"));
+    let mut c = test_config(other_dir.path().join("data"));
     c.device_name = "Other laptop".into();
     c.download_dir = other_dir.path().join("dl");
     let other = Node::start(c).await.unwrap();

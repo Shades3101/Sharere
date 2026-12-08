@@ -34,6 +34,10 @@ use crate::{
 
 /// mDNS service name: only Sharere devices answer on `_sharere._udp.local`.
 pub const MDNS_SERVICE: &str = "sharere";
+/// The discovery group tests use (see [`NodeConfig::mdns_service`]).
+pub const TEST_MDNS_SERVICE: &str = "sharere-test";
+/// How often devices shown by mDNS are checked to still be announced.
+const PRESENCE_EVERY: Duration = Duration::from_secs(60);
 /// How often devices ask the network who's there. The library's default
 /// (0.7 s) is meant for interactive apps; every 3 s still shows a new
 /// device within a few seconds, a closed one disappears after about 10 s,
@@ -89,6 +93,14 @@ pub struct NodeConfig {
     /// measuring, and look this often.
     #[doc(hidden)]
     pub slow_test: Option<(crate::proto::SlowReason, Duration)>,
+    /// The LAN discovery group: devices only see others in the same one.
+    /// [`MDNS_SERVICE`] normally; tests use their own (or set
+    /// `SHARERE_MDNS_SERVICE`) so their throwaway devices never show up in
+    /// real apps on the network.
+    pub mdns_service: String,
+    /// How often to check that devices mDNS showed are still announced.
+    #[doc(hidden)]
+    pub presence_every: Duration,
 }
 
 /// What to do with incoming transfers from paired devices. (Devices that
@@ -113,6 +125,11 @@ impl NodeConfig {
             advertise: true,
             announced_protocols: hello::supported_protocols(),
             slow_test: None,
+            mdns_service: std::env::var("SHARERE_MDNS_SERVICE")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| if cfg!(test) { TEST_MDNS_SERVICE } else { MDNS_SERVICE }.to_string()),
+            presence_every: PRESENCE_EVERY,
         }
     }
 }
@@ -345,7 +362,7 @@ impl Node {
         let lookup = endpoint.address_lookup().context("address lookup unavailable")?;
         lookup.add(memory.clone());
         let mdns = MdnsAddressLookup::builder()
-            .service_name(MDNS_SERVICE)
+            .service_name(config.mdns_service.clone())
             .advertise(config.advertise)
             .discovery_cadence(MDNS_CADENCE)
             .build(endpoint.id())
@@ -387,6 +404,7 @@ impl Node {
         };
         node.rebuild_devices();
         let tasks = vec![
+            tokio::spawn(node.clone().run_presence(mdns.clone())),
             tokio::spawn(node.clone().run_discovery(mdns)),
             tokio::spawn(node.clone().run_device_view()),
             tokio::spawn(node.clone().run_probe()),
@@ -764,37 +782,110 @@ impl Node {
         }
     }
 
+    /// A device announced itself (or announced changes).
+    fn on_discovered(&self, endpoint_info: &iroh::address_lookup::EndpointInfo) {
+        let id = endpoint_info.endpoint_id;
+        if id == self.id() || !self.may_contact(&id) {
+            return;
+        }
+        let addrs = with_loopback(endpoint_info.ip_addrs().copied().collect(), &self.local_addrs());
+        let tag = endpoint_info.data.user_data().map(|u| u.to_string());
+        // New device, or a known one announcing new addresses (it
+        // restarted) or a new tag (renamed, updated): say hello. Otherwise
+        // nothing to do: mDNS itself shows it's still there. mDNS isn't
+        // authenticated, so addresses and names are only trusted once a
+        // hello succeeds.
+        let known = self.inner.nearby_tx.borrow().get(&id).map(|n| (n.addrs.clone(), n.tag.clone()));
+        if known.as_ref().is_some_and(|(a, t)| *a == addrs && *t == tag) {
+            return;
+        }
+        let node = self.clone();
+        tokio::spawn(async move {
+            if !node.greet(id, addrs.clone(), false, tag).await {
+                node.queue_retry(id, addrs);
+            }
+        });
+    }
+
+    /// Devices that left the network.
+    fn gone(&self, ids: &[EndpointId]) {
+        let mut u = self.inner.unanswered.lock().unwrap();
+        for id in ids {
+            u.remove(id);
+        }
+        drop(u);
+        self.inner.nearby_tx.send_if_modified(|m| {
+            let before = m.len();
+            for id in ids {
+                m.remove(id);
+            }
+            m.len() != before
+        });
+    }
+
+    /// mDNS's "device left" notices can be lost: the library drops events
+    /// when a burst fills its queue (20), e.g. many devices starting or
+    /// stopping at once, and gone devices then stayed in Nearby until a
+    /// restart. So every [`PRESENCE_EVERY`] ask mDNS's own address book
+    /// about each device it showed us: one it no longer has is gone. (No
+    /// network traffic: the address book is local.)
+    async fn run_presence(self, mdns: MdnsAddressLookup) {
+        use iroh::address_lookup::AddressLookup;
+        loop {
+            tokio::time::sleep(self.inner.shared.config.presence_every).await;
+            let ids: Vec<EndpointId> =
+                self.inner.nearby_tx.borrow().iter().filter(|(_, n)| !n.probed).map(|(id, _)| *id).collect();
+            let mut checks = tokio::task::JoinSet::new();
+            for id in ids {
+                let Some(mut answers) = mdns.resolve(id) else { continue };
+                checks.spawn(async move {
+                    // Known: answered at once from the address book.
+                    let answer = tokio::time::timeout(Duration::from_millis(500), answers.next()).await;
+                    (id, answer.ok().flatten().and_then(Result::ok))
+                });
+            }
+            let mut gone = Vec::new();
+            while let Some(Ok((id, answer))) = checks.join_next().await {
+                match answer {
+                    // While we asked, its news came to us instead of the
+                    // event stream: handle it the same way.
+                    Some(item) => self.on_discovered(item.endpoint_info()),
+                    None => gone.push(id),
+                }
+            }
+            if !gone.is_empty() {
+                info!(count = gone.len(), "devices no longer announced on the network");
+                self.gone(&gone);
+            }
+        }
+    }
+
+    /// Tests: lists a device as seen by mDNS without it being there.
+    #[doc(hidden)]
+    pub fn pretend_nearby(&self, id: EndpointId, name: &str) {
+        let n = Nearby {
+            name: name.to_string(),
+            os: "test".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            can_receive: true,
+            addrs: Vec::new(),
+            tag: None,
+            proven: Vec::new(),
+            probed: false,
+        };
+        self.inner.nearby_tx.send_modify(|m| {
+            m.insert(id, n);
+        });
+    }
+
     async fn run_discovery(self, mdns: MdnsAddressLookup) {
         let mut events = mdns.subscribe().await;
         while let Some(event) = events.next().await {
             match event {
-                DiscoveryEvent::Discovered { endpoint_info, .. } => {
-                    let id = endpoint_info.endpoint_id;
-                    if id == self.id() || !self.may_contact(&id) {
-                        continue;
-                    }
-                    let addrs = with_loopback(endpoint_info.ip_addrs().copied().collect(), &self.local_addrs());
-                    let tag = endpoint_info.data.user_data().map(|u| u.to_string());
-                    // New device, or a known one announcing new addresses
-                    // (it restarted) or a new tag (renamed, updated): say
-                    // hello. Otherwise nothing to do: mDNS itself shows it's
-                    // still there. mDNS isn't authenticated, so addresses
-                    // and names are only trusted once a hello succeeds.
-                    let known = self.inner.nearby_tx.borrow().get(&id).map(|n| (n.addrs.clone(), n.tag.clone()));
-                    if known.as_ref().is_some_and(|(a, t)| *a == addrs && *t == tag) {
-                        continue;
-                    }
-                    let node = self.clone();
-                    tokio::spawn(async move {
-                        if !node.greet(id, addrs.clone(), false, tag).await {
-                            node.queue_retry(id, addrs);
-                        }
-                    });
-                }
+                DiscoveryEvent::Discovered { endpoint_info, .. } => self.on_discovered(&endpoint_info),
                 DiscoveryEvent::Expired { endpoint_id } => {
                     debug!(%endpoint_id, "mDNS expired");
-                    self.inner.unanswered.lock().unwrap().remove(&endpoint_id);
-                    self.inner.nearby_tx.send_if_modified(|m| m.remove(&endpoint_id).is_some());
+                    self.gone(&[endpoint_id]);
                 }
                 _ => {}
             }

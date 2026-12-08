@@ -12,6 +12,14 @@ use sharere_core::{
     wire, AcceptMode, Event, Node, NodeConfig, TransferError,
 };
 
+/// Test devices join their own discovery group, so they never show up in
+/// real Sharere apps on this network.
+fn test_config(data_dir: std::path::PathBuf) -> NodeConfig {
+    let mut c = NodeConfig::new(data_dir);
+    c.mdns_service = sharere_core::node::TEST_MDNS_SERVICE.into();
+    c
+}
+
 /// Tests that move hundreds of MB take turns, so they don't slow the
 /// others past their time limits.
 static HEAVY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -24,7 +32,7 @@ struct Peer {
 
 async fn peer(name: &str, mode: AcceptMode) -> Peer {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = NodeConfig::new(dir.path().join("data"));
+    let mut c = test_config(dir.path().join("data"));
     c.device_name = name.to_string();
     c.download_dir = dir.path().join("dl");
     c.accept_mode = mode;
@@ -378,7 +386,7 @@ async fn forgotten_device_is_rejected() {
 async fn pairing_survives_restart() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = |n: &str| {
-        let mut c = NodeConfig::new(dir.path().join(n));
+        let mut c = test_config(dir.path().join(n));
         c.device_name = n.into();
         c.download_dir = dir.path().join(format!("{n}-dl"));
         c
@@ -505,7 +513,7 @@ async fn retry_of_finished_transfer_is_not_duplicated() {
 async fn hidden_device_refuses_pairing() {
     let a = peer("A", AcceptMode::Auto).await;
     let dir = tempfile::tempdir().unwrap();
-    let mut c = NodeConfig::new(dir.path().join("data"));
+    let mut c = test_config(dir.path().join("data"));
     c.advertise = false;
     c.download_dir = dir.path().join("dl");
     let hidden = Node::start(c).await.unwrap();
@@ -658,7 +666,7 @@ async fn receiver_problem_is_reported_to_sender() {
     let a = peer("A", AcceptMode::Auto).await;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("blocker"), b"a file where a folder is needed").unwrap();
-    let mut c = NodeConfig::new(dir.path().join("data"));
+    let mut c = test_config(dir.path().join("data"));
     c.device_name = "B".into();
     c.download_dir = dir.path().join("blocker").join("dl");
     let b = Node::start(c).await.unwrap();
@@ -947,7 +955,7 @@ async fn hidden_device_does_not_say_hello_to_strangers() {
     use sharere_core::hello::{self, Hello};
     let c = peer("C", AcceptMode::Auto).await;
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = NodeConfig::new(dir.path().join("data"));
+    let mut cfg = test_config(dir.path().join("data"));
     cfg.advertise = false;
     cfg.device_name = "Secret laptop".into();
     cfg.download_dir = dir.path().join("dl");
@@ -968,7 +976,7 @@ async fn hidden_device_does_not_say_hello_to_strangers() {
 async fn restart_keeps_the_port_while_the_old_node_lets_go() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = || {
-        let mut c = NodeConfig::new(dir.path().join("data"));
+        let mut c = test_config(dir.path().join("data"));
         c.download_dir = dir.path().join("dl");
         c
     };
@@ -1063,7 +1071,7 @@ async fn busy_saved_port_is_replaced_at_once() {
     let squatter = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let taken = squatter.local_addr().unwrap().port();
     std::fs::write(data.join("port"), taken.to_string()).unwrap();
-    let mut c = NodeConfig::new(data.clone());
+    let mut c = test_config(data.clone());
     c.download_dir = dir.path().join("dl");
     let start = std::time::Instant::now();
     let node = Node::start(c).await.unwrap();
@@ -1080,7 +1088,7 @@ async fn busy_saved_port_is_replaced_at_once() {
 async fn incompatible_device_is_flagged_and_send_explains() {
     let a = peer("A", AcceptMode::Auto).await;
     let dir = tempfile::tempdir().unwrap();
-    let mut c = NodeConfig::new(dir.path().join("data"));
+    let mut c = test_config(dir.path().join("data"));
     c.device_name = "Future".into();
     c.download_dir = dir.path().join("dl");
     c.announced_protocols = vec!["sharere/pair/1".into(), "sharere/send/99".into()];
@@ -1140,7 +1148,7 @@ async fn send_survives_the_receiver_vanishing_for_a_while() {
     let a = peer("A", AcceptMode::Auto).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = || {
-        let mut c = NodeConfig::new(dir.path().join("data"));
+        let mut c = test_config(dir.path().join("data"));
         c.device_name = "B".into();
         c.download_dir = dir.path().join("dl");
         c
@@ -1216,7 +1224,7 @@ async fn receiver_explains_a_slow_transfer_to_the_sender() {
     let weak = SlowReason::WeakWifi { link_mbps: 30 };
     let a = peer("A", AcceptMode::Auto).await;
     let dir = tempfile::tempdir().unwrap();
-    let mut c = NodeConfig::new(dir.path().join("data"));
+    let mut c = test_config(dir.path().join("data"));
     c.device_name = "B".into();
     c.download_dir = dir.path().join("dl");
     c.slow_test = Some((weak, Duration::from_millis(20)));
@@ -1279,7 +1287,7 @@ async fn resume_after_a_drop_doesnt_reread_the_received_part() {
     let b = peer("B", AcceptMode::Auto).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = || {
-        let mut c = NodeConfig::new(dir.path().join("data"));
+        let mut c = test_config(dir.path().join("data"));
         c.device_name = "A".into();
         c.download_dir = dir.path().join("dl");
         c
@@ -1365,7 +1373,7 @@ async fn sender_resumes_without_rereading() {
     let a = peer("A", AcceptMode::Auto).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = || {
-        let mut c = NodeConfig::new(dir.path().join("data"));
+        let mut c = test_config(dir.path().join("data"));
         c.device_name = "B".into();
         c.download_dir = dir.path().join("dl");
         c
@@ -1398,4 +1406,29 @@ async fn sender_resumes_without_rereading() {
     assert!(receiver > 90 * 1024 * 1024, "receiver read {receiver} again");
     assert!(sender < receiver, "sender read {sender} bytes again, receiver {receiver}");
     b.shutdown().await;
+}
+
+/// 0.3: a device whose "left the network" notice was lost (mDNS drops
+/// events when a burst fills its queue) is removed by the presence check;
+/// a device that is still there stays.
+#[tokio::test]
+async fn devices_that_left_are_removed_even_if_the_notice_was_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = test_config(dir.path().join("a"));
+    c.device_name = "A".into();
+    c.presence_every = Duration::from_millis(300);
+    let a = Node::start(c).await.unwrap();
+    let b = peer("B", AcceptMode::Auto).await;
+    // B is found the normal way (mDNS in the test group).
+    let mut devices = a.devices();
+    tokio::time::timeout(T, devices.wait_for(|m| m.contains_key(&b.node.id()))).await.unwrap().unwrap();
+    // A device that's gone, its Expired event never delivered.
+    let ghost = iroh::SecretKey::from_bytes(&[9; 32]).public();
+    a.pretend_nearby(ghost, "Ghost laptop");
+    tokio::time::timeout(T, devices.wait_for(|m| m.contains_key(&ghost))).await.unwrap().unwrap();
+    tokio::time::timeout(T, devices.wait_for(|m| !m.contains_key(&ghost))).await.expect("ghost removed").unwrap();
+    // A few more checks later, B is still listed.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(a.devices().borrow().contains_key(&b.node.id()), "a device that is there stays");
+    a.shutdown().await;
 }

@@ -11,6 +11,14 @@ use std::{path::PathBuf, time::Instant};
 
 use sharere_core::{AcceptMode, Event, Node, NodeConfig};
 
+/// Test devices join their own discovery group, so they never show up in
+/// real Sharere apps on this network.
+fn test_config(data_dir: std::path::PathBuf) -> NodeConfig {
+    let mut c = NodeConfig::new(data_dir);
+    c.mdns_service = sharere_core::node::TEST_MDNS_SERVICE.into();
+    c
+}
+
 struct Peer {
     node: Node,
     dl: PathBuf,
@@ -19,7 +27,7 @@ struct Peer {
 
 async fn peer(name: &str) -> Peer {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = NodeConfig::new(dir.path().join("data"));
+    let mut c = test_config(dir.path().join("data"));
     c.device_name = name.to_string();
     c.download_dir = dir.path().join("dl");
     c.accept_mode = AcceptMode::Auto;

@@ -24,6 +24,19 @@ All notable changes to Sharere are recorded here. The format follows
   sides now remember how far they had checked (every 64 MB) while the app
   keeps running, and read only the rest. A file changed in between, or a
   restart, still means reading it in full.
+- Re-checking a partly received (or partly sent) file after a reconnect
+  ran on the threads that also keep connections going. On a slow or busy
+  computer incoming data then piled up unread and out of order until the
+  connection failed ("too many gaps in stream buffer"), so a resume could
+  fail over and over. The re-check now runs on its own thread.
+- Devices that had left the network could stay in Nearby until Sharere
+  restarted: the discovery library drops "device left" notices when many
+  arrive at once (its queue holds 20). Sharere now checks every minute
+  that each listed device is still announced (a local lookup, no network
+  traffic) and removes those that aren't.
+- Sharere's own automated tests showed their throwaway devices in real
+  apps on the same network. Tests now use a separate discovery group
+  (`NodeConfig::mdns_service`, or `SHARERE_MDNS_SERVICE`).
 - A send gave up for good when a reconnect attempt hung on a busy
   receiver for 10 minutes, without trying again. The 10 minutes now count
   from the last time the receiver answered or data moved.

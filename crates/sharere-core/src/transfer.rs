@@ -755,18 +755,11 @@ async fn send_worker(
         let (from, mut hasher) =
             shared.memo.resume(key, offset, Stamp::of(path)).unwrap_or_else(|| (0, blake3::Hasher::new()));
         let mut keep = SaveOnExit::new(&shared.memo, key, path);
-        f.seek(SeekFrom::Start(from)).await.map_err(read_err)?;
-        shared.memo.note_reread(offset - from);
-        let mut left = offset - from;
-        while left > 0 {
-            let want = left.min(CHUNK as u64) as usize;
-            let n = f.read(&mut buf[..want]).await.map_err(read_err)?;
-            if n == 0 {
-                return Err(changed());
-            }
-            hasher.update(&buf[..n]);
-            left -= n as u64;
+        if offset > from {
+            shared.memo.note_reread(offset - from);
+            hasher = hash_range(path.clone(), hasher, from, offset).await.map_err(read_err)?.ok_or_else(changed)?;
         }
+        f.seek(SeekFrom::Start(offset)).await.map_err(read_err)?;
         keep.notes.note(offset, &hasher);
         wire::write_frame(s, &FileHeader { index: i as u32, offset, len: size - offset }).await?;
         let mut left = size - offset;
@@ -804,6 +797,37 @@ async fn send_worker(
         s.finish()?;
     }
     Ok(())
+}
+
+/// Hashes bytes `from..upto` of the file at `path` into `hasher` (`None`:
+/// the file is shorter). Runs on a blocking thread: re-checking gigabytes
+/// in the async tasks held up the threads that keep connections going, so
+/// incoming packets piled up unread and out of order until the connection
+/// failed ("too many gaps in stream buffer").
+async fn hash_range(
+    path: PathBuf,
+    mut hasher: blake3::Hasher,
+    from: u64,
+    upto: u64,
+) -> std::io::Result<Option<blake3::Hasher>> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Seek};
+        let mut f = std::fs::File::open(&path)?;
+        f.seek(SeekFrom::Start(from))?;
+        let mut buf = vec![0u8; CHUNK];
+        let mut left = upto.saturating_sub(from);
+        while left > 0 {
+            let n = f.read(&mut buf[..left.min(CHUNK as u64) as usize])?;
+            if n == 0 {
+                return Ok(None);
+            }
+            hasher.update(&buf[..n]);
+            left -= n as u64;
+        }
+        Ok(Some(hasher))
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// Peer-supplied text shown to the user: no control/formatting characters
@@ -1318,18 +1342,10 @@ async fn recv_stream(state: Arc<RecvState>, mut uni: RecvStream) -> Result<usize
         let mut keep = SaveOnExit::new(&state.shared.memo, key, &part);
         if h.offset > from {
             state.shared.memo.note_reread(h.offset - from);
-            let mut buf = vec![0u8; CHUNK];
-            f.seek(SeekFrom::Start(from)).await?;
-            let mut left = h.offset - from;
-            while left > 0 {
-                let want = left.min(CHUNK as u64) as usize;
-                let n = f.read(&mut buf[..want]).await?;
-                if n == 0 {
-                    bail!("partial file shrank");
-                }
-                hasher.update(&buf[..n]);
-                left -= n as u64;
-            }
+            hasher = hash_range(part.clone(), hasher, from, h.offset)
+                .await
+                .with_context(|| format!("reading {}", part.display()))?
+                .ok_or_else(|| anyhow!("partial file shrank"))?;
         }
         keep.notes.note(h.offset, &hasher);
         f.seek(SeekFrom::Start(h.offset)).await?;

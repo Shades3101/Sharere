@@ -18,6 +18,14 @@ use sharere_core::{
     wire, AcceptMode, Event, Node, NodeConfig,
 };
 
+/// Test devices join their own discovery group, so they never show up in
+/// real Sharere apps on this network.
+fn test_config(data_dir: std::path::PathBuf) -> NodeConfig {
+    let mut c = NodeConfig::new(data_dir);
+    c.mdns_service = sharere_core::node::TEST_MDNS_SERVICE.into();
+    c
+}
+
 /// Cases per fuzz test: `SHARERE_FUZZ_CASES=200000` for a long run.
 fn fuzz_cases() -> u32 {
     std::env::var("SHARERE_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4000)
@@ -145,7 +153,7 @@ struct Peer {
 
 async fn peer(name: &str) -> Peer {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = NodeConfig::new(dir.path().join("data"));
+    let mut c = test_config(dir.path().join("data"));
     c.device_name = name.into();
     c.download_dir = dir.path().join("dl");
     c.accept_mode = AcceptMode::Auto;

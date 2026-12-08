@@ -281,7 +281,6 @@ async fn forward_events(app: AppHandle, node: Node) {
     }
 }
 
-
 async fn forward_devices(app: AppHandle, node: Node) {
     let mut rx = node.devices();
     loop {

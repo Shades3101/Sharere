@@ -755,6 +755,8 @@ async fn send_worker(
         let (from, mut hasher) =
             shared.memo.resume(key, offset, Stamp::of(path)).unwrap_or_else(|| (0, blake3::Hasher::new()));
         let mut keep = SaveOnExit::new(&shared.memo, key, path);
+        // Keep the starting point, in case this attempt ends while hashing.
+        keep.notes.note(from, &hasher);
         if offset > from {
             shared.memo.note_reread(offset - from);
             hasher = hash_range(path.clone(), hasher, from, offset).await.map_err(read_err)?.ok_or_else(changed)?;
@@ -1172,7 +1174,10 @@ async fn receive_accepted(
         Ok(())
     }
     .await;
-    // As on the sending side: let stopped workers note their progress.
+    // Workers whose connection dropped stop by themselves (finishing their
+    // writes, so their notes stay valid); give them a moment, then stop
+    // any still running.
+    let _ = tokio::time::timeout(Duration::from_secs(2), async { while set.join_next().await.is_some() {} }).await;
     set.shutdown().await;
     received?;
     drop(hints);
@@ -1340,6 +1345,8 @@ async fn recv_stream(state: Arc<RecvState>, mut uni: RecvStream) -> Result<usize
         f.set_len(h.offset).await?;
         let (from, mut hasher) = resume.unwrap_or_else(|| (0, blake3::Hasher::new()));
         let mut keep = SaveOnExit::new(&state.shared.memo, key, &part);
+        // Keep the starting point, in case this attempt ends while hashing.
+        keep.notes.note(from, &hasher);
         if h.offset > from {
             state.shared.memo.note_reread(h.offset - from);
             hasher = hash_range(part.clone(), hasher, from, h.offset)
@@ -1352,25 +1359,34 @@ async fn recv_stream(state: Arc<RecvState>, mut uni: RecvStream) -> Result<usize
         let mut w = BufWriter::with_capacity(CHUNK, f);
         let mut left = h.len;
         let (mut pos, mut noted) = (h.offset, h.offset);
-        while left > 0 {
-            let want = left.min(CHUNK as u64) as usize;
-            let chunk = uni
-                .read_chunk(want)
-                .await?
-                .ok_or_else(|| anyhow!("connection ended in the middle of {}", entry.path))?;
-            hasher.update(&chunk);
-            w.write_all(&chunk).await?;
-            state.progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-            left -= chunk.len() as u64;
-            pos += chunk.len() as u64;
-            if pos - noted >= hashmemo::EVERY {
-                // Noted only once the bytes are in the file.
-                w.flush().await?;
-                keep.notes.note(pos, &hasher);
-                noted = pos;
+        let copied: Result<()> = async {
+            while left > 0 {
+                let want = left.min(CHUNK as u64) as usize;
+                let chunk = uni
+                    .read_chunk(want)
+                    .await?
+                    .ok_or_else(|| anyhow!("connection ended in the middle of {}", entry.path))?;
+                hasher.update(&chunk);
+                w.write_all(&chunk).await?;
+                state.progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                left -= chunk.len() as u64;
+                pos += chunk.len() as u64;
+                if pos - noted >= hashmemo::EVERY {
+                    // Noted only once the bytes are in the file.
+                    w.flush().await?;
+                    keep.notes.note(pos, &hasher);
+                    noted = pos;
+                }
             }
+            Ok(())
         }
-        w.flush().await?;
+        .await;
+        // Also when the connection dropped: a write still under way must
+        // land before `keep` records the file's size and time, or the file
+        // looks changed on resume and is read again in full.
+        let flushed = w.flush().await;
+        copied?;
+        flushed?;
         keep.notes.note(size, &hasher);
         let mut expected = [0u8; 32];
         uni.read_exact(&mut expected).await.context("reading file checksum")?;

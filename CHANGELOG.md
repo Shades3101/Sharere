@@ -7,12 +7,27 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
-### Added
-- The log records when Sharere quits, and crashes are written to
-  `logs/crash.log` (included in **Copy diagnostics**), so a Sharere that
-  stopped can be told apart from one that crashed.
+## [0.2.2] - 2026-12-08
 
-## [0.2.1] - 2026-12-07
+Includes the changes of 0.2.1, which was never published (its build's
+upload to GitHub failed).
+
+### Fixed
+- A transfer failed when the connection dropped for more than about 25
+  seconds (3 quick retries). The sender now keeps reconnecting and resumes
+  as long as data has moved in the last 10 minutes, with pauses growing from
+  1 to 20 seconds, and shows "Connection lost, reconnecting…".
+- The receiving side reported a dropped connection as "failed" with a
+  notification, although the transfer resumes when the sender reconnects.
+  It now shows "Connection lost. It continues if … sends it again." and
+  keeps what arrived.
+
+### Added
+- The log records each transfer's start and end with its size, time and
+  speed, and when Sharere quits; crashes are written to `logs/crash.log`
+  (included in **Copy diagnostics**).
+
+## [0.2.1] - 2026-12-07 [not published]
 
 ### Changed
 - Much less background network traffic. Devices publish a short tag of
@@ -72,7 +87,8 @@ First release: sharing between your own laptops on the same network.
 - Bug check before release: 6 review rounds, fuzzing, stress and property
   tests, dependency scan. See [docs/BUGCHECK.md](docs/BUGCHECK.md).
 
-[Unreleased]: https://github.com/Shades3101/Sharere/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/Shades3101/Sharere/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/Shades3101/Sharere/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Shades3101/Sharere/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Shades3101/Sharere/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Shades3101/Sharere/releases/tag/v0.1.0

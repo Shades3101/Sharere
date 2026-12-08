@@ -63,10 +63,25 @@ impl Journal {
     pub fn record(&mut self, ev: &Event) {
         let Ok(value) = serde_json::to_value(ev) else { return };
         match ev {
-            Event::Started { transfer } => self.transfer(&transfer.id).started = Some(value),
-            Event::Progress { id, .. } => {
+            // (Again after an interruption: no longer interrupted.)
+            Event::Started { transfer } => {
+                let t = self.transfer(&transfer.id);
+                t.started = Some(value);
+                t.end = None;
+            }
+            Event::Progress { id, done, .. } => {
                 if let Some(t) = self.known(id) {
+                    // Data moving again ends a "reconnecting" spell.
+                    let before = t.progress.as_ref().and_then(|p| p["done"].as_u64()).unwrap_or(0);
+                    if *done > before && t.end.as_ref().is_some_and(|e| e["type"] == "reconnecting") {
+                        t.end = None;
+                    }
                     t.progress = Some(value);
+                }
+            }
+            Event::Reconnecting { id } | Event::Interrupted { id, .. } => {
+                if let Some(t) = self.known(id) {
+                    t.end = Some(value);
                 }
             }
             // Only for transfers the window has seen start: an offer
@@ -163,6 +178,24 @@ mod tests {
         j.record(&Event::Completed { id: "t1".into(), saved_to: vec![] });
         assert_eq!(types(&j), ["send", "event:started", "event:progress", "event:completed"]);
         assert_eq!(j.replay()[2].payload["done"], 9, "only the latest progress");
+    }
+
+    #[test]
+    fn interruptions_end_when_the_transfer_continues() {
+        let mut j = Journal::default();
+        j.record(&Event::Started { transfer: info("t1") });
+        j.record(&Event::Progress { id: "t1".into(), done: 4, total: 10 });
+        j.record(&Event::Reconnecting { id: "t1".into() });
+        assert_eq!(types(&j).last().unwrap(), "event:reconnecting");
+        j.record(&Event::Progress { id: "t1".into(), done: 4, total: 10 });
+        assert_eq!(types(&j).last().unwrap(), "event:reconnecting", "no new data yet");
+        j.record(&Event::Progress { id: "t1".into(), done: 6, total: 10 });
+        assert_eq!(types(&j).last().unwrap(), "event:progress");
+
+        j.record(&Event::Interrupted { id: "t1".into(), reason: "lost".into() });
+        assert_eq!(types(&j).last().unwrap(), "event:interrupted");
+        j.record(&Event::Started { transfer: info("t1") });
+        assert!(!types(&j).contains(&"event:interrupted".to_string()), "resumed");
     }
 
     #[test]

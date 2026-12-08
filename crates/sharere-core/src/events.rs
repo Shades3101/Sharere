@@ -63,6 +63,18 @@ pub enum Event {
         id: String,
         error: String,
     },
+    /// Sending side: the connection dropped and the send is reconnecting to
+    /// resume (it keeps trying for a while; then `Failed`).
+    Reconnecting {
+        id: String,
+    },
+    /// Receiving side: the connection dropped mid-transfer. What arrived is
+    /// kept, and the transfer resumes (with a new `Started`) if the sender
+    /// reconnects.
+    Interrupted {
+        id: String,
+        reason: String,
+    },
     /// Show this code and ask the user to confirm via
     /// [`crate::Node::confirm_pair`].
     PairCode {

@@ -316,6 +316,9 @@ async fn listen(node: &Node) -> Result<()> {
                         println!("Text from {from_name}:\n{}", clean_text(&text));
                     }
                     Event::Failed { error, .. } => println!("Transfer failed: {}", clean_text(&error)),
+                    Event::Interrupted { .. } => {
+                        println!("Transfer interrupted (connection lost). It continues if the sender tries again.")
+                    }
                     _ => {}
                 }
             }
@@ -365,6 +368,9 @@ async fn send(node: &Node, target: &str, paths: Vec<PathBuf>, text: Option<Strin
                     last = std::time::Instant::now();
                     let speed = done as f64 / started.elapsed().as_secs_f64().max(0.001);
                     println!("  {} / {}  ({}/s)", size(done), size(total), size(speed as u64));
+                }
+                Ok(Event::Reconnecting { id }) if id == tid_hex => {
+                    println!("  Connection lost, reconnecting... (Ctrl-C to cancel)");
                 }
                 _ => {}
             },

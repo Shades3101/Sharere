@@ -1113,3 +1113,85 @@ async fn unknown_protocol_is_reported_clearly() {
     let msg = format!("{err:#}");
     assert!(msg.starts_with(wire::OTHER_VERSION), "{msg}");
 }
+
+/// The pauses between reconnection attempts grow, up to 20 s.
+#[test]
+fn reconnect_pauses_grow() {
+    let secs: Vec<u64> = (1..=8).map(|a| transfer::reconnect_pause(a).as_secs()).collect();
+    assert_eq!(secs, [1, 2, 4, 8, 16, 20, 20, 20]);
+}
+
+/// Regression: a send gave up after 3 tries within about 25 s, so a Wi-Fi
+/// gap of half a minute failed a 10 GB transfer. Now it keeps reconnecting
+/// and resumes once the receiver is back.
+#[tokio::test]
+async fn send_survives_the_receiver_vanishing_for_a_while() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = || {
+        let mut c = NodeConfig::new(dir.path().join("data"));
+        c.device_name = "B".into();
+        c.download_dir = dir.path().join("dl");
+        c
+    };
+    let b = Node::start(cfg()).await.unwrap();
+    pair_up(&a.node, &b).await;
+    let src = tempfile::tempdir().unwrap();
+    let data = pattern(256 * 1024 * 1024, 9);
+    write(&src.path().join("big.bin"), &data);
+
+    let mut events = a.node.events();
+    let (an, bid, f) = (a.node.clone(), b.id(), src.path().join("big.bin"));
+    let send = tokio::spawn(async move { an.send_paths(bid, &[f]).await });
+    // Once data is flowing, the receiver disappears for longer than the
+    // old retry budget...
+    loop {
+        if let Event::Progress { done, .. } = events.recv().await.unwrap() {
+            if done > 0 {
+                break;
+            }
+        }
+    }
+    b.shutdown().await;
+    drop(b);
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    // ...then comes back (same identity and port).
+    let b = Node::start(cfg()).await.unwrap();
+    let sent = tokio::time::timeout(Duration::from_secs(120), send).await.unwrap().unwrap();
+    sent.expect("the send resumes and completes");
+    assert_eq!(std::fs::read(dir.path().join("dl/big.bin")).unwrap(), data);
+    let mut reconnecting = false;
+    while let Ok(e) = events.try_recv() {
+        reconnecting |= matches!(e, Event::Reconnecting { .. });
+    }
+    assert!(reconnecting, "the sender said it was reconnecting");
+    b.shutdown().await;
+}
+
+/// A receiver whose sender went away mid-transfer reports "interrupted"
+/// (it can resume), not "failed", and keeps what arrived.
+#[tokio::test]
+async fn receiver_reports_an_interruption_not_a_failure() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("big.bin"), &pattern(256 * 1024 * 1024, 4));
+    let mut events = b.node.events();
+    let (an, bid, f) = (a.node.clone(), b.node.id(), src.path().join("big.bin"));
+    tokio::spawn(async move { an.send_paths(bid, &[f]).await });
+    let outcome = tokio::time::timeout(T, async {
+        loop {
+            match events.recv().await.unwrap() {
+                Event::Progress { done, .. } if done > 0 => a.node.shutdown().await,
+                e @ (Event::Interrupted { .. } | Event::Failed { .. } | Event::Completed { .. }) => return e,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(outcome, Event::Interrupted { .. }), "{outcome:?}");
+    let partial = std::fs::read_dir(b.dl.join(transfer::PARTIAL_DIR)).unwrap().count();
+    assert!(partial > 0, "what arrived is kept for resuming");
+}

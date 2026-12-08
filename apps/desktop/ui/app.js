@@ -269,9 +269,19 @@ function onStarted(t) {
   renderTransfers();
 }
 
+/** Sender: the connection dropped and Sharere is reconnecting to resume. */
+function onReconnecting(id) {
+  const t = state.transfers.get(id);
+  if (!t || t.status !== "active") return;
+  t.reconnecting = true;
+  t.samples = []; // no speed or time left while nothing moves
+  renderTransfers();
+}
+
 function onProgress(id, done, total) {
   const t = state.transfers.get(id);
   if (!t) return;
+  if (t.reconnecting && done > t.done) t.reconnecting = false;
   const now = performance.now();
   t.samples.push([now, done]);
   while (t.samples.length > 2 && now - t.samples[0][0] > 3000) t.samples.shift();
@@ -351,7 +361,8 @@ function updateRow(t) {
   if (t.status === "active") {
     const sp = speedOf(t);
     const left = sp > 0 ? (t.total_bytes - t.done) / sp : NaN;
-    sub = t.done === 0 && sending ? "Waiting for the other device…"
+    sub = t.reconnecting ? `${size(t.done)} of ${size(t.total_bytes)} · Connection lost, reconnecting…`
+      : t.done === 0 && sending ? "Waiting for the other device…"
       : textOnly ? "Sending…"
       : `${size(t.done)} of ${size(t.total_bytes)}${sp > 0 ? ` · ${size(sp)}/s · ${duration(left)} left` : ""}`;
   } else if (t.status === "done") {
@@ -362,7 +373,7 @@ function updateRow(t) {
   }
   row.sub.textContent = sub;
   const pct = t.total_bytes ? Math.min(100, (t.done / t.total_bytes) * 100) : (t.status === "done" ? 100 : 0);
-  row.bar.hidden = !(t.status === "active" || t.status === "done") || textOnly;
+  row.bar.hidden = !["active", "done", "interrupted"].includes(t.status) || textOnly;
   row.fill.style.width = `${pct}%`;
 
   // Rebuild buttons only when the set of actions changes.
@@ -637,6 +648,12 @@ function onEvent(ev) {
       break;
     }
     case "cancelled": dropIncoming(ev.id); finish(ev.id, "cancelled", "Cancelled."); break;
+    case "reconnecting": onReconnecting(ev.id); break;
+    case "interrupted": {
+      const t = state.transfers.get(ev.id);
+      if (t) finish(ev.id, "interrupted", `Connection lost. It continues if ${t.peer_name} sends it again.`);
+      break;
+    }
     case "failed": dropIncoming(ev.id); finish(ev.id, "failed", ev.error); break;
     case "incoming": queueIncoming(ev.transfer); break;
     case "pair_code": onPairCode(ev); break;

@@ -45,7 +45,12 @@ const CHUNK: usize = 1024 * 1024;
 pub const PARTIAL_DIR: &str = ".partial";
 /// Keep this much disk space free after a transfer.
 const DISK_MARGIN: u64 = 64 * 1024 * 1024;
-const SEND_ATTEMPTS: u32 = 3;
+/// After the connection drops, a send keeps reconnecting until no data has
+/// moved for this long. (Wi-Fi can vanish for minutes: a laptop's adapter
+/// changing power mode, roaming, a microwave.)
+const RECONNECT_PATIENCE: Duration = Duration::from_secs(10 * 60);
+/// Longest pause between reconnection attempts.
+const MAX_RECONNECT_PAUSE: Duration = Duration::from_secs(20);
 /// Forcing a file onto the disk ("fsync") costs several milliseconds each
 /// on some systems (macOS especially), whatever the file's size. So before
 /// reporting success we force out every file of at least this size…
@@ -310,6 +315,39 @@ fn peer_cancelled(conn: &Connection) -> bool {
     closed_with(conn, close::CANCELLED)
 }
 
+/// The connection broke (silence, reset, network gone) or the sender quit
+/// Sharere, as opposed to either side stopping the transfer on purpose:
+/// it can be resumed.
+fn connection_lost(conn: &Connection) -> bool {
+    match conn.close_reason() {
+        Some(ConnectionError::TimedOut | ConnectionError::Reset | ConnectionError::ConnectionClosed(_)) => true,
+        // An unfinished transfer "closed normally": the sender shut down.
+        Some(ConnectionError::ApplicationClosed(ac)) => ac.error_code == close::OK.into(),
+        _ => false,
+    }
+}
+
+/// Pause before reconnection attempt `attempt + 1`: 1, 2, 4, 8, 16, then
+/// 20 seconds.
+pub fn reconnect_pause(attempt: u32) -> Duration {
+    Duration::from_secs(1u64 << attempt.saturating_sub(1).min(5)).min(MAX_RECONNECT_PAUSE)
+}
+
+/// One line per finished transfer, so a slow or failed one can be traced.
+fn log_outcome(verb: &str, id: &str, result: &Result<impl Sized>, total: u64, started: std::time::Instant) {
+    let secs = started.elapsed().as_secs_f64();
+    match result {
+        Ok(_) => tracing::info!(
+            id,
+            bytes = total,
+            secs = format!("{secs:.0}"),
+            mb_per_s = format!("{:.1}", total as f64 / 1e6 / secs.max(0.001)),
+            "{verb}"
+        ),
+        Err(e) => tracing::info!(id, secs = format!("{secs:.0}"), "not {verb}: {e:#}"),
+    }
+}
+
 fn spawn_progress(shared: Arc<Shared>, id: String, done: Arc<AtomicU64>, total: u64) -> AbortOnDrop {
     AbortOnDrop(tokio::spawn(async move {
         let mut last = u64::MAX;
@@ -363,12 +401,16 @@ pub async fn send(
     };
     let offer = Offer { transfer_id: id, sender_name: shared.device_name(), entries: selection.entries.clone(), text };
     let cancel = shared.begin(id, peer, true);
+    tracing::info!(id = %idhex, files = info.files, bytes = total, "sending");
     shared.emit(Event::Started { transfer: info });
+    let started = std::time::Instant::now();
     let progress = Arc::new(AtomicU64::new(0));
     let ticker = spawn_progress(shared.clone(), idhex.clone(), progress.clone(), total);
     let sources = Arc::new(selection.sources);
 
     let mut attempt = 0;
+    // Patience is counted from the last time the receiver had more data.
+    let (mut best, mut moved_at) = (0u64, std::time::Instant::now());
     let result = loop {
         attempt += 1;
         let attempt_fut = send_once(endpoint, shared, resolve(), &offer, &sources, &progress, attempt);
@@ -379,16 +421,27 @@ pub async fn send(
         match r {
             Ok(()) => break Ok(()),
             Err(_) if cancel.is_set() => break Err(TransferError::Cancelled.into()),
-            Err(e) if e.downcast_ref::<TransferError>().is_some() || attempt >= SEND_ATTEMPTS => break Err(e),
+            // Declined, refused, another version, never reachable: final.
+            Err(e) if e.downcast_ref::<TransferError>().is_some() => break Err(e),
             Err(e) => {
-                warn!(id = %idhex, attempt, "send interrupted, retrying: {e:#}");
+                let done = progress.load(Ordering::Relaxed);
+                if done > best {
+                    (best, moved_at) = (done, std::time::Instant::now());
+                }
+                if moved_at.elapsed() >= RECONNECT_PATIENCE {
+                    break Err(e.context("the connection was lost and couldn't be restored"));
+                }
+                warn!(id = %idhex, attempt, done, "send interrupted, reconnecting: {e:#}");
+                shared.emit(Event::Reconnecting { id: idhex.clone() });
+                let pause = reconnect_pause(attempt);
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(attempt as u64)) => {}
+                    _ = tokio::time::sleep(pause) => {}
                     _ = cancel.wait() => break Err(TransferError::Cancelled.into()),
                 }
             }
         }
     };
+    log_outcome("sent", &idhex, &result, total, started);
     drop(ticker);
     shared.end(&id);
     match &result {
@@ -724,6 +777,8 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
     let cancel = shared.begin(id, peer, false);
     shared.set_conn(id, &conn);
     let progress = Arc::new(AtomicU64::new(0));
+    tracing::info!(id = %idhex, bytes = total, "receiving");
+    let started = std::time::Instant::now();
     let ticker = spawn_progress(shared.clone(), idhex.clone(), progress.clone(), total);
     let mut accepted = false;
     // The folder in use when the transfer starts (it can be changed in
@@ -748,6 +803,9 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
     let superseded = shared.take_superseded(&conn);
     let cancelled = cancel.is_set() || peer_cancelled(&conn);
     shared.end(&id);
+    if !superseded {
+        log_outcome("received", &idhex, &res, total, started);
+    }
     match &res {
         Ok(saved) => {
             shared.forget_accepted(peer, id);
@@ -761,6 +819,12 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
             shared.forget_accepted(peer, id);
             remove_partial(&root, &peer, &id).await;
             shared.emit(Event::Cancelled { id: idhex });
+        }
+        // The network dropped out: keep what arrived; the sender reconnects
+        // and resumes if it can (it reports a real failure itself).
+        Err(e) if accepted && e.downcast_ref::<TransferError>().is_none() && connection_lost(&conn) => {
+            shared.mark_accepted(peer, id, digest);
+            shared.emit(Event::Interrupted { id: idhex, reason: format!("{e:#}") });
         }
         Err(e) => {
             // A retry of this offer stays accepted for an hour from now.

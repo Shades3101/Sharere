@@ -9,6 +9,7 @@ pub mod identity;
 pub mod node;
 pub mod pairing;
 pub mod proto;
+mod quarantine;
 pub mod sanitize;
 pub mod settings;
 mod shared;

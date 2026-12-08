@@ -1484,3 +1484,51 @@ async fn a_paired_device_that_says_hello_is_found() {
     // retries alone would take longer).
     .expect("A must see B after B said hello");
 }
+
+/// Every received file, inside folders too, is marked like a download.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn received_files_are_quarantined() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("tool.sh"), b"#!/bin/sh\n");
+    write(&src.path().join("Kit/one.txt"), b"one");
+    write(&src.path().join("Kit/deep/two.txt"), b"two");
+    let paths = vec![src.path().join("tool.sh"), src.path().join("Kit")];
+    tokio::time::timeout(T, a.node.send_paths(b.node.id(), &paths)).await.unwrap().unwrap();
+    for f in ["tool.sh", "Kit/one.txt", "Kit/deep/two.txt"] {
+        let out = std::process::Command::new("xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(b.dl.join(f))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{f} has no quarantine mark");
+        let v = String::from_utf8(out.stdout).unwrap();
+        let parts: Vec<&str> = v.trim().split(';').collect();
+        assert_eq!(parts.len(), 4, "{v}");
+        assert_eq!(parts[0], "0081");
+        assert_eq!(parts[2], "Sharere");
+    }
+}
+
+/// Every received file, inside folders too, gets the Mark of the Web.
+#[cfg(windows)]
+#[tokio::test]
+async fn received_files_get_mark_of_the_web() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    pair_up(&a.node, &b.node).await;
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("tool.exe"), b"MZ");
+    write(&src.path().join("Kit/deep/two.txt"), b"two");
+    let paths = vec![src.path().join("tool.exe"), src.path().join("Kit")];
+    tokio::time::timeout(T, a.node.send_paths(b.node.id(), &paths)).await.unwrap().unwrap();
+    for f in ["tool.exe", "Kit/deep/two.txt"] {
+        let mut s = b.dl.join(f).into_os_string();
+        s.push(":Zone.Identifier");
+        assert_eq!(std::fs::read_to_string(s).unwrap(), "[ZoneTransfer]\r\nZoneId=3\r\n", "{f}");
+        assert!(!std::fs::read(b.dl.join(f)).unwrap().is_empty());
+    }
+}

@@ -1446,6 +1446,7 @@ fn finalize(root: &Path, pdir: &Path, entries: &[Entry]) -> Result<Vec<PathBuf>>
     let mut mapping: HashMap<&str, String> = HashMap::new();
     let mut taken: HashSet<String> = HashSet::new();
     let mut tops = Vec::new();
+    let mut mark_failed = None;
     for e in entries {
         let top = e.path.split('/').next().expect("validated");
         if !mapping.contains_key(top) {
@@ -1480,6 +1481,12 @@ fn finalize(root: &Path, pdir: &Path, entries: &[Entry]) -> Result<Vec<PathBuf>>
                 }
                 std::fs::rename(pdir.join(format!("{i}.part")), &dest)
                     .with_context(|| format!("saving {}", dest.display()))?;
+                // Mark it like a download, before setting its time (writing
+                // the Windows stream changes it). Only finished files.
+                // Failures are reported once per transfer.
+                if let Err(err) = crate::quarantine::mark(&dest) {
+                    mark_failed.get_or_insert_with(|| format!("{}: {err}", dest.display()));
+                }
                 apply_metadata(&dest, e);
             }
         }
@@ -1492,6 +1499,9 @@ fn finalize(root: &Path, pdir: &Path, entries: &[Entry]) -> Result<Vec<PathBuf>>
         if let Ok(dest) = dest_of(e) {
             apply_metadata(&dest, e);
         }
+    }
+    if let Some(err) = mark_failed {
+        warn!("couldn't mark received files as downloaded (the drive may not support it): {err}");
     }
     if let Err(e) = std::fs::remove_dir_all(pdir) {
         warn!("couldn't remove {}: {e}", pdir.display());

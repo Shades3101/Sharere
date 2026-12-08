@@ -7,6 +7,12 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Received files are marked as coming from another computer, like
+  downloads. macOS checks a received app or script and asks before it
+  first opens; Windows may show SmartScreen for a received `.exe`. Drives
+  that can't hold the mark still get the files.
+
 ## [0.6.0] - 2026-12-19
 
 ### Changed

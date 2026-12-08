@@ -99,6 +99,23 @@ command-line tool); use `--data-dir` to run a separate test identity.
   - control messages have a size limit;
   - there must be enough free disk space before a transfer is accepted.
 
+### Received files are marked like downloads
+
+Sharere marks every file it receives as coming from another computer, the
+same way a browser or AirDrop does. Your system then checks the file before
+it is opened:
+
+- **macOS:** the first time you open a received app or script, macOS checks
+  it and asks you first.
+- **Windows:** a received `.exe` may show a SmartScreen warning, and Office
+  opens received documents in Protected View.
+- **Linux:** there is no such check, so nothing is marked.
+
+Some drives (FAT32, exFAT, many network shares) can't hold the mark. The
+files are still saved, but unmarked, and your system won't check them. Sharere
+only notes this in its log, so if your receive folder is on such a drive, be
+careful opening apps and scripts from it.
+
 ### What gets left out, and limits
 
 - Inside a folder you send, Sharere skips links, special files, files it

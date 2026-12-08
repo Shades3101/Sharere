@@ -311,11 +311,11 @@ async fn listen_asks_per_device() {
     tokio::time::timeout(T, send).await.unwrap().unwrap().unwrap();
     screen.wait_for("Files from Other laptop will be accepted without asking").await;
     assert_eq!(auto_accept_in(&data, other.id()), Some(true));
-    assert!(save.join("x.txt").exists());
+    assert!(save.join("Other laptop").join("x.txt").exists());
 
     // The next offer arrives without a question.
     tokio::time::timeout(T, other.send_paths(id, &[src])).await.unwrap().unwrap();
-    assert!(save.join("x (1).txt").exists());
+    assert!(save.join("Other laptop").join("x (1).txt").exists());
     assert_eq!(screen.text().matches("[y/N/a]").count(), 1, "{}", screen.text());
 
     let _ = bash.kill();

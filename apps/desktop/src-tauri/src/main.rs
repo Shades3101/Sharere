@@ -4,6 +4,7 @@
 mod commands;
 mod journal;
 mod logs;
+mod lowmem;
 mod state;
 mod tray;
 mod update;
@@ -122,6 +123,9 @@ fn main() {
         // the window back.
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => show_window(_app),
+        tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Focused(focused), .. } if label == "main" => {
+            lowmem::set_low(_app, !focused)
+        }
         _ => {}
     });
 }

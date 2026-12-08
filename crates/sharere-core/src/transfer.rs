@@ -748,6 +748,7 @@ async fn send_worker(
         let changed = || failed(format!("{} changed while it was being sent — try again", path.display()));
         let mut f =
             tokio::fs::File::open(path).await.map_err(|e| failed(format!("can't read {}: {e}", path.display())))?;
+        low_io_priority(&f);
         let read_err = |e: std::io::Error| failed(format!("reading {}: {e}", path.display()));
         // Hash the part the receiver already has: from where this app got
         // to in an earlier attempt, if it can (see `hashmemo`).
@@ -801,6 +802,31 @@ async fn send_worker(
     Ok(())
 }
 
+/// Windows: reads and writes of transfer files step aside for everything
+/// else that needs the disk (other apps, and Windows loading swapped-out
+/// memory back, e.g. Sharere's own window). On a PC short of memory, full
+/// speed disk use by a transfer made every window lag. With nothing else
+/// waiting, low-priority I/O runs at full speed. Elsewhere: nothing.
+#[cfg(windows)]
+fn low_io_priority(f: &impl std::os::windows::io::AsRawHandle) {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIoPriorityHintInfo, IoPriorityHintLow, SetFileInformationByHandle, FILE_IO_PRIORITY_HINT_INFO,
+    };
+    let info = FILE_IO_PRIORITY_HINT_INFO { PriorityHint: IoPriorityHintLow };
+    // SAFETY: a valid open handle and a correctly sized struct; a failure
+    // only means normal priority.
+    unsafe {
+        SetFileInformationByHandle(
+            f.as_raw_handle(),
+            FileIoPriorityHintInfo,
+            (&info as *const FILE_IO_PRIORITY_HINT_INFO).cast(),
+            std::mem::size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32,
+        );
+    }
+}
+#[cfg(not(windows))]
+fn low_io_priority<T>(_: &T) {}
+
 /// Hashes bytes `from..upto` of the file at `path` into `hasher` (`None`:
 /// the file is shorter). Runs on a blocking thread: re-checking gigabytes
 /// in the async tasks held up the threads that keep connections going, so
@@ -815,6 +841,7 @@ async fn hash_range(
     tokio::task::spawn_blocking(move || {
         use std::io::{Read, Seek};
         let mut f = std::fs::File::open(&path)?;
+        low_io_priority(&f);
         f.seek(SeekFrom::Start(from))?;
         let mut buf = vec![0u8; CHUNK];
         let mut left = upto.saturating_sub(from);
@@ -1342,6 +1369,7 @@ async fn recv_stream(state: Arc<RecvState>, mut uni: RecvStream) -> Result<usize
             .open(&part)
             .await
             .with_context(|| format!("opening {}", part.display()))?;
+        low_io_priority(&f);
         f.set_len(h.offset).await?;
         let (from, mut hasher) = resume.unwrap_or_else(|| (0, blake3::Hasher::new()));
         let mut keep = SaveOnExit::new(&state.shared.memo, key, &part);

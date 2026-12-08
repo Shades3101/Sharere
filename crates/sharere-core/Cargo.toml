@@ -25,6 +25,10 @@ filetime.workspace = true
 unicode-normalization.workspace = true
 netdev.workspace = true
 
+# Windows: low disk priority for transfer files (see `transfer::low_io_priority`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 libc = "0.2"
 tempfile = "3"

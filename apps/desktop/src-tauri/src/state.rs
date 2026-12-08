@@ -194,9 +194,20 @@ pub fn describe(t: &TransferInfo) -> String {
     }
 }
 
+/// Progress goes to the window at most this often per transfer (the core
+/// reports up to 10 times a second): fewer redraws, the same look.
+const WINDOW_PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether a progress update should go to the window now, given when the
+/// last one for that transfer did. The last one (done == total) always goes.
+fn progress_due(last: Option<std::time::Instant>, now: std::time::Instant, done: u64, total: u64) -> bool {
+    done >= total || last.is_none_or(|l| now.duration_since(l) >= WINDOW_PROGRESS_EVERY)
+}
+
 async fn forward_events(app: AppHandle, node: Node) {
     let mut rx = node.events();
     let mut transfers: HashMap<String, TransferInfo> = HashMap::new();
+    let mut progress_sent: HashMap<String, std::time::Instant> = HashMap::new();
     loop {
         let ev = match rx.recv().await {
             Ok(ev) => ev,
@@ -250,9 +261,26 @@ async fn forward_events(app: AppHandle, node: Node) {
             _ => {}
         }
         app.state::<AppState>().journal.lock().unwrap().record(&ev);
+        match &ev {
+            Event::Progress { id, done, total } => {
+                let now = std::time::Instant::now();
+                if !progress_due(progress_sent.get(id).copied(), now, *done, *total) {
+                    continue;
+                }
+                progress_sent.insert(id.clone(), now);
+            }
+            Event::Completed { id, .. }
+            | Event::Failed { id, .. }
+            | Event::Cancelled { id }
+            | Event::Declined { id, .. } => {
+                progress_sent.remove(id);
+            }
+            _ => {}
+        }
         let _ = app.emit("sharere://event", &ev);
     }
 }
+
 
 async fn forward_devices(app: AppHandle, node: Node) {
     let mut rx = node.devices();
@@ -263,5 +291,20 @@ async fn forward_devices(app: AppHandle, node: Node) {
         if rx.changed().await.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_reaches_the_window_four_times_a_second() {
+        let t0 = std::time::Instant::now();
+        let ms = |n| t0 + std::time::Duration::from_millis(n);
+        assert!(progress_due(None, t0, 1, 10), "the first one");
+        assert!(!progress_due(Some(t0), ms(100), 2, 10));
+        assert!(progress_due(Some(t0), ms(250), 3, 10));
+        assert!(progress_due(Some(t0), ms(10), 10, 10), "the last one, always");
     }
 }

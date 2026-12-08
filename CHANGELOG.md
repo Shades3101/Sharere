@@ -7,6 +7,13 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Smoother on a busy computer (Windows): transfer files are read and
+  written at low disk priority, so other apps, and Windows loading memory
+  back from disk, come first (at full speed when nothing else waits); the
+  window asks WebView2 to keep its memory low while it isn't in front; and
+  progress reaches the window 4 times a second instead of up to 10.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

@@ -10,6 +10,7 @@
   --accent-soft: #e8efff;
   --ok: #16a34a;
   --danger: #dc2626;
+  --warn: #b45309;
   --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 4px 12px rgba(16, 24, 40, .06);
   --radius: 14px;
   color-scheme: light;
@@ -27,6 +28,7 @@
     --accent-soft: #1f2a44;
     --ok: #34d399;
     --danger: #f87171;
+    --warn: #fbbf24;
     --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 6px 16px rgba(0, 0, 0, .3);
     color-scheme: dark;
   }
@@ -121,6 +123,8 @@ body.dragging .tile.offline { opacity: .45; }
 .bar > i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: inherit; transition: width .15s linear; }
 .transfer.done .bar > i { background: var(--ok); }
 .transfer.bad .sub { color: var(--danger); white-space: normal; }
+/* Why a transfer is slow, and what helps. */
+.transfer .why { margin-top: 6px; color: var(--warn); font-size: 12.5px; white-space: normal; }
 
 /* ── buttons ── */
 .btn {

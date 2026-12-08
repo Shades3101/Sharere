@@ -29,3 +29,6 @@ fs4 = "1.1"
 walkdir = "2.5"
 filetime = "0.2"
 unicode-normalization = "0.1"
+# The version iroh already uses; "apple-wifi-extra" reads the Mac's Wi-Fi
+# link speed (CoreWLAN, no permission needed).
+netdev = { version = "=0.48.1", features = ["apple-wifi-extra"] }

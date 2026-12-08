@@ -274,8 +274,49 @@ function onReconnecting(id) {
   const t = state.transfers.get(id);
   if (!t || t.status !== "active") return;
   t.reconnecting = true;
+  t.slow = null;
   t.samples = []; // no speed or time left while nothing moves
   renderTransfers();
+}
+
+/** Why the transfer is slow: `here` measured on this computer, `there`
+ *  reported by the other one (sending side). Both null: not slow any more. */
+function onSlow({ id, here, there }) {
+  const t = state.transfers.get(id);
+  if (!t) return;
+  t.slow = here || there ? { here, there } : null;
+  renderTransfers();
+}
+
+function slowText(t) {
+  const s = t.slow;
+  if (!s || t.status !== "active" || t.reconnecting) return "";
+  const kind = (r) => r && Object.keys(r)[0];
+  const lines = [];
+  if (s.there) lines.push(explainSlow(s.there, t.peer_name));
+  // The same congestion seen from both ends: say it once.
+  if (s.here && kind(s.here) !== kind(s.there)) lines.push(explainSlow(s.here, null));
+  return lines.join(" ");
+}
+
+/** The same sentences as `sharere_core::slow::explain`. */
+function explainSlow(reason, device) {
+  const [kind, v] = Object.entries(reason)[0] || [];
+  const rate = (kb) => (kb >= 1000 ? `${(kb / 1000).toFixed(1)} MB/s` : `${kb} KB/s`);
+  switch (kind) {
+    case "other_traffic":
+      return device
+        ? `Other apps on ${device} are using the network (${rate(v.kb_per_s)}). Pausing big downloads, uploads or torrents there speeds this up.`
+        : `Other apps on this computer are using the network (${rate(v.kb_per_s)}). Pausing big downloads, uploads or torrents speeds this up.`;
+    case "weak_wifi":
+      return device
+        ? `${device}'s Wi-Fi link is slow (${v.link_mbps} Mbit/s). Moving it closer to the router, or using a network cable, speeds this up.`
+        : `This computer's Wi-Fi link is slow (${v.link_mbps} Mbit/s). Moving closer to the router, or using a network cable, speeds this up.`;
+    case "congested":
+      return `The network is slow to respond (delays of ${v.delay_ms} ms): another device or app may be using it heavily.`;
+    default:
+      return "";
+  }
 }
 
 function onProgress(id, done, total) {
@@ -300,6 +341,7 @@ function finish(id, status, message = "", savedTo = []) {
   t.status = status;
   t.message = message;
   t.savedTo = savedTo;
+  t.slow = null;
   if (status === "done") t.done = t.total_bytes;
   renderTransfers();
 }
@@ -340,9 +382,10 @@ function updateRow(t) {
     const sub = h("div", { class: "sub" });
     const fill = h("i");
     const bar = h("div", { class: "bar" }, fill);
+    const why = h("div", { class: "why", role: "status" });
     const actions = h("div", { class: "row-actions" });
-    const el = h("div", { class: "row-card transfer" }, art, h("div", { class: "grow" }, title, sub, bar), actions);
-    row = { el, art, title, sub, bar, fill, actions, key: "" };
+    const el = h("div", { class: "row-card transfer" }, art, h("div", { class: "grow" }, title, sub, bar, why), actions);
+    row = { el, art, title, sub, bar, fill, why, actions, key: "" };
     state.rows.set(t.id, row);
   }
   const sending = t.direction === "send";
@@ -375,6 +418,9 @@ function updateRow(t) {
   const pct = t.total_bytes ? Math.min(100, (t.done / t.total_bytes) * 100) : (t.status === "done" ? 100 : 0);
   row.bar.hidden = !["active", "done", "interrupted"].includes(t.status) || textOnly;
   row.fill.style.width = `${pct}%`;
+  const why = slowText(t);
+  if (row.why.textContent !== why) row.why.textContent = why;
+  row.why.hidden = !why;
 
   // Rebuild buttons only when the set of actions changes.
   const retry = state.sendPaths.get(t.id);
@@ -649,6 +695,7 @@ function onEvent(ev) {
     }
     case "cancelled": dropIncoming(ev.id); finish(ev.id, "cancelled", "Cancelled."); break;
     case "reconnecting": onReconnecting(ev.id); break;
+    case "slow": onSlow(ev); break;
     case "interrupted": {
       const t = state.transfers.get(ev.id);
       if (t) finish(ev.id, "interrupted", `Connection lost. It continues if ${t.peer_name} sends it again.`);

@@ -23,6 +23,7 @@ fs4.workspace = true
 walkdir.workspace = true
 filetime.workspace = true
 unicode-normalization.workspace = true
+netdev.workspace = true
 
 [dev-dependencies]
 libc = "0.2"

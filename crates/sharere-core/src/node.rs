@@ -85,6 +85,10 @@ pub struct NodeConfig {
     /// version.
     #[doc(hidden)]
     pub announced_protocols: Vec<String>,
+    /// Tests: report this as the reason a transfer is slow, without
+    /// measuring, and look this often.
+    #[doc(hidden)]
+    pub slow_test: Option<(crate::proto::SlowReason, Duration)>,
 }
 
 /// What to do with incoming transfers from paired devices. (Devices that
@@ -108,6 +112,7 @@ impl NodeConfig {
             accept_mode: AcceptMode::Auto,
             advertise: true,
             announced_protocols: hello::supported_protocols(),
+            slow_test: None,
         }
     }
 }

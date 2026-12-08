@@ -319,6 +319,7 @@ async fn listen(node: &Node) -> Result<()> {
                     Event::Interrupted { .. } => {
                         println!("Transfer interrupted (connection lost). It continues if the sender tries again.")
                     }
+                    Event::Slow { here: Some(r), .. } => println!("  Slow: {}", sharere_core::slow::explain(r, None)),
                     _ => {}
                 }
             }
@@ -350,6 +351,7 @@ async fn send(node: &Node, target: &str, paths: Vec<PathBuf>, text: Option<Strin
     let mut task = tokio::spawn(async move { n.send_selection_with_id(id, selection, text, Some(tid)).await });
     let mut last = std::time::Instant::now();
     let mut interrupted = false;
+    let peer_name = node.devices().borrow().get(&id).map(|d| d.name.clone()).unwrap_or_else(|| short(&id));
     let result = loop {
         tokio::select! {
             r = &mut task => break r?,
@@ -371,6 +373,15 @@ async fn send(node: &Node, target: &str, paths: Vec<PathBuf>, text: Option<Strin
                 }
                 Ok(Event::Reconnecting { id }) if id == tid_hex => {
                     println!("  Connection lost, reconnecting... (Ctrl-C to cancel)");
+                }
+                Ok(Event::Slow { id, here, there }) if id == tid_hex => {
+                    if let Some(r) = there {
+                        println!("  Slow: {}", sharere_core::slow::explain(r, Some(&peer_name)));
+                    }
+                    // The same congestion seen from both ends: say it once.
+                    if let Some(r) = here.filter(|h| there.is_none_or(|t| std::mem::discriminant(h) != std::mem::discriminant(&t))) {
+                        println!("  Slow: {}", sharere_core::slow::explain(r, None));
+                    }
                 }
                 _ => {}
             },

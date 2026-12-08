@@ -22,6 +22,7 @@ use iroh::{
 use serde::Serialize;
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter},
+    sync::mpsc,
     task::JoinSet,
 };
 use tracing::{debug, warn};
@@ -31,12 +32,12 @@ use crate::{
     hello::clean_name,
     node::AcceptMode,
     proto::{
-        close, hex, Done, Entry, EntryKind, FileHeader, Offer, Outcome, Reply, TransferId, ALPN, DATA_STREAMS,
-        MAX_ENTRIES, MAX_MTIME, MAX_TEXT,
+        close, features, hex, Done, Entry, EntryKind, FileHeader, Offer, Outcome, Reply, SlowReason, TransferId, ALPN,
+        DATA_STREAMS, MAX_ENTRIES, MAX_MTIME, MAX_TEXT,
     },
     sanitize,
     shared::{Ask, CancelFlag, Shared},
-    wire,
+    slow, wire,
 };
 
 const CHUNK: usize = 1024 * 1024;
@@ -251,7 +252,8 @@ fn check_offer_size(entries: &[Entry]) -> Result<()> {
     if entries.len() > MAX_ENTRIES {
         return Err(too_many());
     }
-    let probe = Offer { transfer_id: [0; 16], sender_name: "x".repeat(64), entries: entries.to_vec(), text: None };
+    let probe =
+        Offer { transfer_id: [0; 16], sender_name: "x".repeat(64), entries: entries.to_vec(), text: None, features: 0 };
     if wire::encoded_len(&probe)? + FRAME_HEADROOM > wire::MAX_FRAME {
         return Err(too_many());
     }
@@ -399,7 +401,13 @@ pub async fn send(
         names: top_names(&selection.entries),
         has_text: text.is_some(),
     };
-    let offer = Offer { transfer_id: id, sender_name: shared.device_name(), entries: selection.entries.clone(), text };
+    let offer = Offer {
+        transfer_id: id,
+        sender_name: shared.device_name(),
+        entries: selection.entries.clone(),
+        text,
+        features: features::HINTS,
+    };
     let cancel = shared.begin(id, peer, true);
     tracing::info!(id = %idhex, files = info.files, bytes = total, "sending");
     shared.emit(Event::Started { transfer: info });
@@ -482,7 +490,7 @@ async fn send_once(
         bail!("connected to the wrong device");
     }
     shared.set_conn(id, &conn);
-    let res = send_on(&conn, offer, sources, progress).await;
+    let res = send_on(shared, &conn, offer, sources, progress).await;
     match &res {
         Ok(()) => conn.close(close::OK.into(), b"done"),
         Err(_) if peer_cancelled(&conn) => return Err(TransferError::Cancelled.into()),
@@ -499,6 +507,7 @@ async fn send_once(
 }
 
 async fn send_on(
+    shared: &Arc<Shared>,
     conn: &Connection,
     offer: &Offer,
     sources: &Arc<Vec<Option<PathBuf>>>,
@@ -536,9 +545,16 @@ async fn send_on(
     }
     // Watch the control stream while sending: if the receiver has to stop
     // (disk full, damaged data…) it says why, and we stop right away with
-    // that reason instead of a generic connection error.
-    let mut outcome = Box::pin(wire::expect_frame::<Outcome>(&mut ctl_r));
+    // that reason instead of a generic connection error. It also says why
+    // the transfer is slow on its side, if it is.
+    let mut said = Said::new(ctl_r);
     let reported = |reason: &str| failed(format!("the other device reported: {}", clean_text(reason)));
+    let idhex = hex(&offer.transfer_id);
+    let mut hints = Hints::new(shared, &idhex);
+    let total = entries.iter().map(Entry::size).sum();
+    let (forced, every) = slow_settings(shared);
+    let mut watcher = slow::Watcher::new(conn, progress.clone(), total, false, forced);
+    let mut looks = looks(every);
     loop {
         tokio::select! {
             r = set.join_next() => match r {
@@ -546,8 +562,8 @@ async fn send_on(
                 Some(r) => {
                     if let Err(e) = r.context("send worker panicked")? {
                         if e.downcast_ref::<TransferError>().is_none() {
-                            let said = tokio::time::timeout(Duration::from_secs(2), &mut outcome).await;
-                            if let Ok(Ok(Outcome::Failed { reason })) = said {
+                            let o = tokio::time::timeout(Duration::from_secs(2), said.outcome(&mut hints)).await;
+                            if let Ok(Ok(Outcome::Failed { reason })) = o {
                                 return Err(reported(&reason));
                             }
                         }
@@ -555,20 +571,117 @@ async fn send_on(
                     }
                 }
             },
-            o = &mut outcome => {
-                return Err(match o? {
-                    Outcome::Failed { reason } => reported(&reason),
-                    Outcome::Ok => failed("the other device ended the transfer early"),
-                });
+            o = said.next() => match o? {
+                Outcome::Hint(h) => hints.there(h),
+                Outcome::Failed { reason } => return Err(reported(&reason)),
+                Outcome::Ok => return Err(failed("the other device ended the transfer early")),
+            },
+            _ = looks.tick() => {
+                if let Some(h) = watcher.look().await {
+                    hints.here(h);
+                }
             }
         }
     }
     wire::write_frame(&mut ctl_s, &Done { files: file_count }).await?;
     ctl_s.finish()?;
-    match outcome.await? {
-        Outcome::Ok => Ok(()),
+    match said.outcome(&mut hints).await? {
         Outcome::Failed { reason } => Err(reported(&reason)),
+        _ => Ok(()),
     }
+}
+
+/// Reads the receiver's control messages in the background, so waiting for
+/// one can sit in a `select!` next to other work.
+struct Said {
+    rx: mpsc::Receiver<Result<Outcome>>,
+    _task: AbortOnDrop,
+}
+
+impl Said {
+    fn new(mut ctl_r: RecvStream) -> Self {
+        let (tx, rx) = mpsc::channel(4);
+        let task = tokio::spawn(async move {
+            loop {
+                let frame = wire::expect_frame::<Outcome>(&mut ctl_r).await;
+                let last = !matches!(frame, Ok(Outcome::Hint(_)));
+                if tx.send(frame).await.is_err() || last {
+                    break;
+                }
+            }
+        });
+        Self { rx, _task: AbortOnDrop(task) }
+    }
+
+    async fn next(&mut self) -> Result<Outcome> {
+        self.rx.recv().await.unwrap_or_else(|| Err(anyhow!("peer closed the stream unexpectedly")))
+    }
+
+    /// The final word (`Ok` or `Failed`), passing on hints meanwhile.
+    async fn outcome(&mut self, hints: &mut Hints<'_>) -> Result<Outcome> {
+        loop {
+            match self.next().await? {
+                Outcome::Hint(h) => hints.there(h),
+                o => return Ok(o),
+            }
+        }
+    }
+}
+
+/// What the window shows about why a transfer is slow. Emits
+/// [`Event::Slow`] when that changes, and clears it when dropped (the
+/// attempt ended).
+struct Hints<'a> {
+    shared: &'a Arc<Shared>,
+    id: &'a str,
+    here: Option<SlowReason>,
+    there: Option<SlowReason>,
+}
+
+impl<'a> Hints<'a> {
+    fn new(shared: &'a Arc<Shared>, id: &'a str) -> Self {
+        Self { shared, id, here: None, there: None }
+    }
+    fn here(&mut self, h: Option<SlowReason>) {
+        if h != self.here {
+            self.here = h;
+            self.emit();
+        }
+    }
+    fn there(&mut self, h: Option<SlowReason>) {
+        if h != self.there {
+            self.there = h;
+            self.emit();
+        }
+    }
+    fn emit(&self) {
+        self.shared.emit(Event::Slow { id: self.id.to_string(), here: self.here, there: self.there });
+    }
+}
+
+impl Drop for Hints<'_> {
+    fn drop(&mut self) {
+        if self.here.is_some() || self.there.is_some() {
+            (self.here, self.there) = (None, None);
+            self.emit();
+        }
+    }
+}
+
+/// How the slow-transfer check runs: normally measured every
+/// [`slow::EVERY`]; tests force a reason and a quicker pace.
+fn slow_settings(shared: &Shared) -> (Option<SlowReason>, Duration) {
+    match shared.config.slow_test {
+        Some((reason, every)) => (Some(reason), every),
+        None => (None, slow::EVERY),
+    }
+}
+
+/// Ticks for the slow-transfer check, the first one after `every`.
+fn looks(every: Duration) -> tokio::time::Interval {
+    let mut i = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    i
 }
 
 async fn send_worker(
@@ -709,7 +822,11 @@ async fn decline(ctl_s: &mut SendStream, reason: &str) {
 async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
     let peer = conn.remote_id();
     let (mut ctl_s, mut ctl_r) = tokio::time::timeout(Duration::from_secs(15), conn.accept_bi()).await??;
-    let offer: Offer = tokio::time::timeout(Duration::from_secs(30), wire::expect_frame(&mut ctl_r)).await??;
+    let offer = tokio::time::timeout(Duration::from_secs(30), wire::read_bytes_max(&mut ctl_r, wire::MAX_FRAME))
+        .await??
+        .context("peer closed the stream unexpectedly")?;
+    // The current layout or the older one (0.1/0.2 senders).
+    let offer = Offer::decode(&offer).context("decoding message")?;
     let id = offer.transfer_id;
     let idhex = hex(&id);
     let sender_name = clean_name(&offer.sender_name);
@@ -915,6 +1032,9 @@ async fn receive_accepted(
 
     let n = offer.entries.len();
     let files_total = offer.entries.iter().filter(|e| !e.is_dir()).count();
+    let total: u64 = offer.entries.iter().map(Entry::size).sum();
+    // Senders from 0.3 on want to hear why the transfer is slow here.
+    let tell_sender = offer.features & features::HINTS != 0;
     let state = Arc::new(RecvState {
         pdir: pdir.clone(),
         entries: offer.entries,
@@ -929,6 +1049,10 @@ async fn receive_accepted(
     let mut done: Option<Done> = None;
     let mut completed = 0usize;
     let mut set = JoinSet::new();
+    let mut hints = Hints::new(shared, &idhex);
+    let (forced, every) = slow_settings(shared);
+    let mut watcher = slow::Watcher::new(conn, progress.clone(), total, true, forced);
+    let mut looks = looks(every);
     while done.is_none() || completed < files_total {
         tokio::select! {
             uni = conn.accept_uni() => {
@@ -946,8 +1070,18 @@ async fn receive_accepted(
             _ = tokio::time::sleep(Duration::from_secs(30)), if done.is_some() && set.is_empty() => {
                 bail!("the sender finished without sending every file");
             }
+            _ = looks.tick() => {
+                if let Some(h) = watcher.look().await {
+                    hints.here(h);
+                    if tell_sender {
+                        // Best effort: a lost hint only means a missing tip.
+                        let _ = tokio::time::timeout(Duration::from_secs(2), wire::write_frame(ctl_s, &Outcome::Hint(h))).await;
+                    }
+                }
+            }
         }
     }
+    drop(hints);
     if done.is_some_and(|d| d.files != files_total as u64) {
         bail!("the sender reported a different number of files");
     }

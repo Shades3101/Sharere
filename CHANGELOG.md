@@ -7,6 +7,21 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- A slow transfer says why, under its progress bar, and what helps: other
+  apps on either computer using the network heavily (a torrent, say), a
+  weak Wi-Fi link, or a network that is slow to respond. Each computer
+  checks its own side every 3 seconds during a transfer (link type and
+  speed, all traffic on the link compared with the transfer's own,
+  round-trip time); the receiving computer tells the sender, so you see
+  "Other apps on Acer are using the network (1.3 MB/s)…" on the computer
+  you sent from. `sharere-cli` prints the same.
+
+### Changed
+- Protocol: offers carry a `features` field and receivers may send
+  `Outcome::Hint` messages during a transfer, only to senders that list
+  the feature. Older versions are unaffected in both directions.
+
 ## [0.2.2] - 2026-12-08
 
 Includes the changes of 0.2.1, which was never published (its build's

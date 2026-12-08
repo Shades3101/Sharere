@@ -44,6 +44,7 @@ fn sample_offer() -> Offer {
             Entry { path: "Photos/a.jpg".into(), kind: EntryKind::File { size: 1234 }, mtime: None, executable: true },
         ],
         text: Some("hi".into()),
+        features: 0,
     }
 }
 
@@ -117,7 +118,7 @@ proptest! {
 
     #[test]
     fn accepted_offers_stay_inside_download_folder(entries in entries_strategy(), text in proptest::option::of("\\PC{0,20}")) {
-        let offer = Offer { transfer_id: [1; 16], sender_name: "x".into(), entries, text };
+        let offer = Offer { transfer_id: [1; 16], sender_name: "x".into(), entries, text, features: 0 };
         if validate_offer(&offer).is_ok() {
             let root = Path::new("/downloads/Sharere");
             for e in &offer.entries {
@@ -241,6 +242,7 @@ async fn hostile_peer_cannot_break_receiver() {
                         executable: false,
                     }],
                     text: None,
+                    features: 0,
                 };
                 let _ = wire::write_frame(&mut s, &offer).await;
                 if let Ok(Some(Reply::Accept { .. })) =
@@ -275,8 +277,13 @@ async fn hostile_peer_cannot_break_receiver() {
                         executable: false,
                     })
                     .collect();
-                let offer =
-                    Offer { transfer_id: [round as u8; 16], sender_name: "x".repeat(10_000), entries, text: None };
+                let offer = Offer {
+                    transfer_id: [round as u8; 16],
+                    sender_name: "x".repeat(10_000),
+                    entries,
+                    text: None,
+                    features: 0,
+                };
                 let _ = wire::write_frame(&mut s, &offer).await;
             }
         }

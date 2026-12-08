@@ -116,6 +116,26 @@ async function run() {
   const sendsBefore = pendingSends.length;
   check("sending to it is refused", startSend("dd44", ["/x/a.txt"]) === false && pendingSends.length === sendsBefore);
 
+  // 6. A slow transfer says why, for each side, and stops saying it once
+  //    it's fast again or finished.
+  const st = { id: "s9", direction: "send", peer: "aa11", peer_name: "Acer", files: 1, folders: 0, total_bytes: 7e9, names: ["big.mkv"], has_text: false };
+  emit("sharere://event", { type: "started", transfer: st });
+  emit("sharere://event", { type: "progress", id: "s9", done: 1e8, total: 7e9 });
+  emit("sharere://event", { type: "slow", id: "s9", here: null, there: { other_traffic: { kb_per_s: 1300 } } });
+  await sleep(120);
+  let why = rowOf("s9").why;
+  check("slow transfer names the other device's reason", !why.hidden && why.textContent.startsWith("Other apps on Acer are using the network (1.3 MB/s)."), why.textContent);
+  emit("sharere://event", { type: "slow", id: "s9", here: { congested: { delay_ms: 650 } }, there: { weak_wifi: { link_mbps: 54 } } });
+  await sleep(120);
+  check("both sides' reasons are shown", why.textContent.includes("Acer's Wi-Fi link is slow (54 Mbit/s)") && why.textContent.includes("650 ms"), why.textContent);
+  emit("sharere://event", { type: "slow", id: "s9", here: null, there: null });
+  await sleep(120);
+  check("the reason goes away when it's fast again", why.hidden && why.textContent === "", why.textContent);
+  emit("sharere://event", { type: "slow", id: "s9", here: { weak_wifi: { link_mbps: 30 } }, there: null });
+  emit("sharere://event", { type: "completed", id: "s9", saved_to: [] });
+  await sleep(120);
+  check("a finished transfer shows no reason", why.hidden, why.textContent);
+
   // 7. An available update shows a bar; installing it is asked for once.
   window.offerUpdate = true;
   await checkUpdate();

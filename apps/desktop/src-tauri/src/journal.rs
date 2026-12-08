@@ -3,8 +3,8 @@
 //! created again when it's opened; on loading it replays this journal
 //! through the same code that handles live events.
 //!
-//! Kept small: per transfer only how it started, its latest progress and
-//! how it ended, for the last [`MAX_TRANSFERS`] transfers; plus pairing
+//! Kept small: per transfer only how it started, its latest progress, why
+//! it is slow (if it is) and how it ended, for the last [`MAX_TRANSFERS`] transfers; plus pairing
 //! requests still waiting for an answer.
 
 use std::collections::VecDeque;
@@ -30,6 +30,7 @@ struct TransferLog {
     send: Option<Value>,
     started: Option<Value>,
     progress: Option<Value>,
+    slow: Option<Value>,
     text: Option<Value>,
     end: Option<Value>,
 }
@@ -79,6 +80,12 @@ impl Journal {
                     t.progress = Some(value);
                 }
             }
+            // The latest reason, or none once it's cleared.
+            Event::Slow { id, here, there } => {
+                if let Some(t) = self.known(id) {
+                    t.slow = (here.is_some() || there.is_some()).then_some(value);
+                }
+            }
             Event::Reconnecting { id } | Event::Interrupted { id, .. } => {
                 if let Some(t) = self.known(id) {
                     t.end = Some(value);
@@ -120,6 +127,7 @@ impl Journal {
                 ("send", &t.send),
                 ("event", &t.started),
                 ("event", &t.progress),
+                ("event", &t.slow),
                 ("text", &t.text),
                 ("event", &t.end),
             ];
@@ -196,6 +204,21 @@ mod tests {
         assert_eq!(types(&j).last().unwrap(), "event:interrupted");
         j.record(&Event::Started { transfer: info("t1") });
         assert!(!types(&j).contains(&"event:interrupted".to_string()), "resumed");
+    }
+
+    #[test]
+    fn the_latest_slow_reason_is_kept_until_cleared() {
+        use sharere_core::proto::SlowReason;
+        let mut j = Journal::default();
+        j.record(&Event::Started { transfer: info("t1") });
+        j.record(&Event::Progress { id: "t1".into(), done: 4, total: 10 });
+        let weak = Some(SlowReason::WeakWifi { link_mbps: 30 });
+        j.record(&Event::Slow { id: "t1".into(), here: None, there: weak });
+        j.record(&Event::Slow { id: "t1".into(), here: weak, there: weak });
+        assert_eq!(types(&j), ["event:started", "event:progress", "event:slow"]);
+        assert_eq!(j.replay()[2].payload["here"]["weak_wifi"]["link_mbps"], 30);
+        j.record(&Event::Slow { id: "t1".into(), here: None, there: None });
+        assert_eq!(types(&j), ["event:started", "event:progress"]);
     }
 
     #[test]

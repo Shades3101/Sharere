@@ -259,6 +259,7 @@ async fn rejects_path_traversal() {
                 executable: false,
             }],
             text: None,
+            features: 0,
         };
         wire::write_frame(&mut s, &offer).await.unwrap();
         let reply: Reply = wire::expect_frame(&mut r).await.unwrap();
@@ -603,6 +604,7 @@ async fn hand_made_transfers_absurd_date_and_bad_checksum() {
                 executable: false,
             }],
             text: None,
+            features: 0,
         };
         wire::write_frame(&mut s, &offer).await.unwrap();
         let reply: Reply = wire::expect_frame(&mut r).await.unwrap();
@@ -672,6 +674,8 @@ fn one_file_offer(id: proto::TransferId, name: &str, size: u64) -> Offer {
         sender_name: "A".into(),
         entries: vec![Entry { path: name.into(), kind: EntryKind::File { size }, mtime: None, executable: false }],
         text: None,
+        // As 0.1/0.2 send it.
+        features: 0,
     }
 }
 
@@ -1194,4 +1198,54 @@ async fn receiver_reports_an_interruption_not_a_failure() {
     assert!(matches!(outcome, Event::Interrupted { .. }), "{outcome:?}");
     let partial = std::fs::read_dir(b.dl.join(transfer::PARTIAL_DIR)).unwrap().count();
     assert!(partial > 0, "what arrived is kept for resuming");
+}
+
+/// 0.3: the receiver says why a transfer is slow on its side, the sender
+/// shows it, and both clear it at the end. An older sender (no `HINTS` in
+/// its offer) gets no hints, only the usual final answer.
+#[tokio::test]
+async fn receiver_explains_a_slow_transfer_to_the_sender() {
+    use sharere_core::proto::SlowReason;
+    let weak = SlowReason::WeakWifi { link_mbps: 30 };
+    let a = peer("A", AcceptMode::Auto).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = NodeConfig::new(dir.path().join("data"));
+    c.device_name = "B".into();
+    c.download_dir = dir.path().join("dl");
+    c.slow_test = Some((weak, Duration::from_millis(20)));
+    let b = Node::start(c).await.unwrap();
+    pair_up(&a.node, &b).await;
+    let src = tempfile::tempdir().unwrap();
+    let data = pattern(64 * 1024 * 1024, 5);
+    write(&src.path().join("big.bin"), &data);
+
+    let (mut aev, mut bev) = (a.node.events(), b.events());
+    tokio::time::timeout(T, a.node.send_paths(b.id(), &[src.path().join("big.bin")])).await.unwrap().unwrap();
+    let slow = |ev: &mut tokio::sync::broadcast::Receiver<Event>| {
+        let mut seen = Vec::new();
+        while let Ok(e) = ev.try_recv() {
+            if let Event::Slow { here, there, .. } = e {
+                seen.push((here, there));
+            }
+        }
+        seen
+    };
+    let on_a = slow(&mut aev);
+    assert!(on_a.contains(&(None, Some(weak))), "the sender shows the receiver's reason: {on_a:?}");
+    assert_eq!(on_a.last(), Some(&(None, None)), "cleared at the end: {on_a:?}");
+    let on_b = slow(&mut bev);
+    assert_eq!(on_b.first(), Some(&(Some(weak), None)), "the receiver shows it too: {on_b:?}");
+    assert_eq!(on_b.last(), Some(&(None, None)), "{on_b:?}");
+    assert_eq!(std::fs::read(dir.path().join("dl/big.bin")).unwrap(), data);
+
+    // A 0.2 sender, by hand: several looks happen while it waits, yet the
+    // only answers it gets are the ones it knows.
+    let conn = a.node.endpoint().connect(b.id(), proto::ALPN).await.unwrap();
+    let (mut s, mut r) = conn.open_bi().await.unwrap();
+    wire::write_frame(&mut s, &one_file_offer([9; 16], "old.txt", 3)).await.unwrap();
+    let reply: Reply = tokio::time::timeout(T, wire::expect_frame(&mut r)).await.unwrap().unwrap();
+    assert!(matches!(reply, Reply::Accept { .. }), "{reply:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(finish_by_hand(&conn, &mut s, &mut r, b"old").await, proto::Outcome::Ok);
+    b.shutdown().await;
 }

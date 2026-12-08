@@ -11,6 +11,7 @@ pub mod proto;
 pub mod sanitize;
 pub mod settings;
 mod shared;
+pub mod slow;
 pub mod store;
 pub mod transfer;
 pub mod wire;

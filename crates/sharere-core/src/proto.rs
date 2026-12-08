@@ -11,7 +11,17 @@
 //!    blake3 hash of the *whole* file. Every file appears exactly once.
 //! 4. S sends [`Done`] on the control stream once all streams are finished.
 //! 5. R moves the verified files into place and replies [`Outcome`].
+//!
+//! While files flow, R may send [`Outcome::Hint`] frames (why the transfer
+//! is slow on its side) if S listed [`features::HINTS`] in its offer.
+//!
+//! Compatibility: newer fields go at the end of a message. Older readers
+//! ignore bytes they don't expect (postcard stops reading after the fields
+//! it knows); newer readers accept the older, shorter layout
+//! ([`Offer::decode`]). New [`Outcome`] variants are only ever sent to a
+//! sender that announced the matching feature.
 
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 pub const ALPN: &[u8] = b"sharere/send/1";
@@ -64,6 +74,12 @@ impl Entry {
     }
 }
 
+/// Optional abilities a sender announces in [`Offer::features`].
+pub mod features {
+    /// The sender reads [`super::Outcome::Hint`] frames during the transfer.
+    pub const HINTS: u32 = 1;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
     pub transfer_id: TransferId,
@@ -71,6 +87,53 @@ pub struct Offer {
     #[serde(deserialize_with = "bounded::deserialize")]
     pub entries: Vec<Entry>,
     pub text: Option<String>,
+    /// [`features`] bits. Added in 0.3.0: older senders don't send it
+    /// (read as 0) and older receivers ignore it.
+    pub features: u32,
+}
+
+/// An offer as Sharere 0.1 and 0.2 send it.
+#[derive(Deserialize)]
+struct OfferV1 {
+    transfer_id: TransferId,
+    sender_name: String,
+    #[serde(deserialize_with = "bounded::deserialize")]
+    entries: Vec<Entry>,
+    text: Option<String>,
+}
+
+impl Offer {
+    /// Reads an offer in the current layout or the older, shorter one.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if let Ok(o) = postcard::from_bytes::<Offer>(bytes) {
+            return Ok(o);
+        }
+        let v1: OfferV1 = postcard::from_bytes(bytes)?;
+        Ok(Self {
+            transfer_id: v1.transfer_id,
+            sender_name: v1.sender_name,
+            entries: v1.entries,
+            text: v1.text,
+            features: 0,
+        })
+    }
+}
+
+/// Why a transfer is slow, as one device sees its own side (see
+/// [`crate::slow`]). New reasons need a new [`features`] bit: an older
+/// sender couldn't read them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlowReason {
+    /// Other apps on the device are using its network link heavily
+    /// (their traffic, both directions, in KB/s).
+    OtherTraffic { kb_per_s: u32 },
+    /// The device's Wi-Fi link is slow: weak signal, or far from the router
+    /// (link speed in Mbit/s).
+    WeakWifi { link_mbps: u32 },
+    /// Data takes long to get through: queues on the network are full
+    /// (round-trip time in ms).
+    Congested { delay_ms: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +166,13 @@ pub struct Done {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Ok,
-    Failed { reason: String },
+    Failed {
+        reason: String,
+    },
+    /// Not an outcome: sent during the transfer, when the receiver's view
+    /// of why it is slow changes (`None`: no longer slow). Only sent if the
+    /// offer listed [`features::HINTS`]; followed later by `Ok` or `Failed`.
+    Hint(Option<SlowReason>),
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -176,13 +245,76 @@ mod tests {
 
         // The limit itself is still fine, one more is not.
         let dir = Entry { path: "a".into(), kind: EntryKind::Dir, mtime: None, executable: false };
-        let mut o =
-            Offer { transfer_id: [1; 16], sender_name: "x".into(), entries: vec![dir; MAX_ENTRIES], text: None };
+        let mut o = Offer {
+            transfer_id: [1; 16],
+            sender_name: "x".into(),
+            entries: vec![dir; MAX_ENTRIES],
+            text: None,
+            features: 0,
+        };
         let ok = postcard::to_allocvec(&o).unwrap();
         assert_eq!(postcard::from_bytes::<Offer>(&ok).unwrap().entries.len(), MAX_ENTRIES);
         o.entries.push(o.entries[0].clone());
         assert!(postcard::from_bytes::<Offer>(&postcard::to_allocvec(&o).unwrap()).is_err());
         let r = Reply::Accept { offsets: vec![7; 3] };
         assert_eq!(postcard::from_bytes::<Reply>(&postcard::to_allocvec(&r).unwrap()).unwrap(), r);
+    }
+
+    /// The offer as 0.1/0.2 write and read it.
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct OldOffer {
+        transfer_id: TransferId,
+        sender_name: String,
+        entries: Vec<Entry>,
+        text: Option<String>,
+    }
+
+    #[test]
+    fn offers_work_with_older_versions() {
+        let file = Entry { path: "a.txt".into(), kind: EntryKind::File { size: 5 }, mtime: Some(1), executable: false };
+        let new = Offer {
+            transfer_id: [3; 16],
+            sender_name: "Mac".into(),
+            entries: vec![file.clone()],
+            text: Some("hi".into()),
+            features: features::HINTS,
+        };
+        // An older receiver reads a new offer and ignores the features.
+        let seen_by_old: OldOffer = postcard::from_bytes(&postcard::to_allocvec(&new).unwrap()).unwrap();
+        assert_eq!(seen_by_old.entries, vec![file.clone()]);
+        assert_eq!(seen_by_old.text.as_deref(), Some("hi"));
+        // A new receiver reads an older sender's offer: no features.
+        let old = OldOffer { transfer_id: [3; 16], sender_name: "PC".into(), entries: vec![file], text: None };
+        let o = Offer::decode(&postcard::to_allocvec(&old).unwrap()).unwrap();
+        assert_eq!((o.sender_name.as_str(), o.features, o.entries.len()), ("PC", 0, 1));
+        // And its own layout as is.
+        assert_eq!(Offer::decode(&postcard::to_allocvec(&new).unwrap()).unwrap(), new);
+        // Garbage is still refused.
+        assert!(Offer::decode(&[1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn hints_dont_change_the_older_outcomes() {
+        // 0.1/0.2 senders read Ok and Failed by position; Hint comes after.
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        enum OldOutcome {
+            Ok,
+            Failed { reason: String },
+        }
+        for (new, old) in [
+            (Outcome::Ok, OldOutcome::Ok),
+            (Outcome::Failed { reason: "disk full".into() }, OldOutcome::Failed { reason: "disk full".into() }),
+        ] {
+            assert_eq!(postcard::from_bytes::<OldOutcome>(&postcard::to_allocvec(&new).unwrap()).unwrap(), old);
+        }
+        for h in [
+            None,
+            Some(SlowReason::WeakWifi { link_mbps: 54 }),
+            Some(SlowReason::OtherTraffic { kb_per_s: 1300 }),
+            Some(SlowReason::Congested { delay_ms: 650 }),
+        ] {
+            let bytes = postcard::to_allocvec(&Outcome::Hint(h)).unwrap();
+            assert_eq!(postcard::from_bytes::<Outcome>(&bytes).unwrap(), Outcome::Hint(h));
+        }
     }
 }

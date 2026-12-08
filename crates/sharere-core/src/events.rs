@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use iroh::EndpointId;
 use serde::Serialize;
 
+pub use crate::proto::SlowReason;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Direction {
@@ -67,6 +69,14 @@ pub enum Event {
     /// resume (it keeps trying for a while; then `Failed`).
     Reconnecting {
         id: String,
+    },
+    /// Why the transfer is slow: `here` as this device sees its own side,
+    /// `there` as the other device reported it (sending side only). Both
+    /// `None`: not slow any more. Sent when it changes.
+    Slow {
+        id: String,
+        here: Option<SlowReason>,
+        there: Option<SlowReason>,
     },
     /// Receiving side: the connection dropped mid-transfer. What arrived is
     /// kept, and the transfer resumes (with a new `Started`) if the sender

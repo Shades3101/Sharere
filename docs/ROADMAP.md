@@ -21,6 +21,11 @@ phone hotspot.
 
 - **Every desktop OS**: Windows, macOS and Linux.
 - **Resume**: interrupted transfers continue instead of starting over (done).
+- **Says why it's slow**: other apps using the network, weak Wi-Fi or a
+  congested network, measured on both computers (done, 0.3.0). Next:
+  prioritise Sharere's small acknowledgement packets on Wi-Fi, if a test
+  shows it helps (Windows may ignore the setting on home PCs; macOS needs
+  a change in iroh).
 - **Queue for offline devices**: send now, delivered when the laptop wakes up.
 - **Shared clipboard** between paired laptops (opt-in).
 - **Several devices at once**, and a history with re-send.
@@ -38,7 +43,7 @@ changes; a patch release (0.x.y) only fixes bugs.
 |---|---|
 | **0.1.0** (released) | Same Wi-Fi, pairing, files, folders, text, resume, Windows/macOS/Linux installers |
 | **0.2.0** Foundations | Protocol version check with a clear "update the other laptop" message, auto-update from GitHub releases, log file and "Copy diagnostics", ask for a device name on first launch |
-| **0.3.0** Feels native | Windows right-click "Send to", macOS Share menu / Finder item, Linux file-manager action; notifications with Open / Show in folder |
+| **0.3.0** Feels native | Slow transfers say why (other apps using the network, weak Wi-Fi, a congested network) on both computers (done); Windows right-click "Send to", macOS Share menu / Finder item, Linux file-manager action; notifications with Open / Show in folder |
 | **0.4.0** AirDrop-style receiving | "Paired only / Everyone for 10 minutes / Off", Accept with previews, device icons |
 | **0.5.0** Better than AirDrop | Queue for offline devices, send to several devices, transfer history |
 | **0.6.0** | Shared clipboard (opt-in) |

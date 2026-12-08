@@ -26,6 +26,8 @@ All notable changes to Sharere are recorded here. The format follows
 - A new file, `ask_first.json`, lists the devices that ask first. If an
   older version saves `devices.json` and drops the new field, those devices
   still ask after you upgrade again.
+- docs/SECURITY.md: what Sharere protects, its known gaps, and what must be
+  done before sending over the internet.
 
 ### Changed
 - **Ask before receiving files** now means "ask for every device, even ones

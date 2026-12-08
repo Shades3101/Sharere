@@ -145,6 +145,8 @@ verification. That is faster than typical Wi-Fi.
 What was tested, what was found and fixed, and what is still untested:
 [docs/BUGCHECK.md](docs/BUGCHECK.md).
 
+How Sharere stays secure, and its known gaps: [docs/SECURITY.md](docs/SECURITY.md).
+
 ## Building from source
 
 Prerequisites: [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org)

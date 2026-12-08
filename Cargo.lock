@@ -5215,6 +5215,7 @@ dependencies = [
  "clap",
  "libc",
  "rand 0.9.5",
+ "serde_json",
  "sharere-core",
  "tempfile",
  "tokio",

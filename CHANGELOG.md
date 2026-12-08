@@ -12,6 +12,24 @@ All notable changes to Sharere are recorded here. The format follows
   downloads. macOS checks a received app or script and asks before it
   first opens; Windows may show SmartScreen for a received `.exe`. Drives
   that can't hold the mark still get the files.
+- Each paired device has its own choice: accept its files without asking,
+  or ask first. A new pairing asks first, unless you say during pairing
+  that it is your own device. Change it from the device's menu
+  (**Accept files without asking**), with **Always accept from …** when
+  files arrive, or with `sharere-cli trust` / `untrust`. `sharere-cli pair`
+  and `listen` ask after pairing, `listen` takes `a` (always) for incoming
+  files, and `sharere-cli devices` shows the choice. Only you can change it
+  on your computer; nothing the other device sends can.
+- `devices.json` has a new `auto_accept` field for each device. Devices
+  paired before this version have none and keep accepting without asking.
+  Older versions ignore the field, so they still read the file.
+- A new file, `ask_first.json`, lists the devices that ask first. If an
+  older version saves `devices.json` and drops the new field, those devices
+  still ask after you upgrade again.
+
+### Changed
+- **Ask before receiving files** now means "ask for every device, even ones
+  set to accept without asking".
 
 ## [0.6.0] - 2026-12-19
 

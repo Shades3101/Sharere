@@ -137,9 +137,19 @@ async fn confirm_and_exchange(
         }
     };
     shared.pending_pairs.lock().unwrap().remove(&pair_id);
+    // Only our own user's answer counts here; the other side's never does.
+    let own = shared.pair_own.lock().unwrap().remove(&pair_id);
     let _ = send.finish();
     let result = if mine && theirs {
-        let dev = PairedDevice { id: peer, name: peer_name, os: peer_os, paired_at: now(), last_addrs: vec![] };
+        let dev = PairedDevice {
+            id: peer,
+            name: peer_name,
+            os: peer_os,
+            paired_at: now(),
+            last_addrs: vec![],
+            // New pairings ask first unless the user said it's their own.
+            auto_accept: own,
+        };
         store.upsert(dev.clone()).map(|_| dev)
     } else if they_first || mine {
         Err(anyhow!("pairing was cancelled or not confirmed on the other device"))

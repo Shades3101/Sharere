@@ -127,6 +127,9 @@ pub struct Shared {
     peer_conns: Mutex<HashMap<usize, (EndpointId, Connection)>>,
     /// Pairing confirmations waiting for the user, by pair id.
     pub pending_pairs: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// Pairing prompts the local user answered with "this is my own
+    /// device": that device's files are then accepted without asking.
+    pub pair_own: Mutex<HashSet<String>>,
     /// Held while answering an incoming pairing request.
     pub pairing_busy: tokio::sync::Mutex<()>,
     /// Consecutive pairing handshakes abandoned before the reveal, used to
@@ -163,6 +166,7 @@ impl Shared {
             held: Mutex::new(HashMap::new()),
             peer_conns: Mutex::new(HashMap::new()),
             pending_pairs: Mutex::new(HashMap::new()),
+            pair_own: Mutex::new(HashSet::new()),
             pairing_busy: tokio::sync::Mutex::new(()),
             pairing_aborts: Mutex::new(0),
             memo: Default::default(),

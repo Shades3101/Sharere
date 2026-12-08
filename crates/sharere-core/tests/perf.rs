@@ -47,7 +47,7 @@ async fn pair(a: &Node, b: &Node) {
         tokio::spawn(async move {
             while let Ok(e) = ev.recv().await {
                 if let Event::PairCode { pair_id, .. } = e {
-                    n.confirm_pair(&pair_id, true);
+                    n.confirm_pair_own(&pair_id, true, true);
                 }
             }
         });

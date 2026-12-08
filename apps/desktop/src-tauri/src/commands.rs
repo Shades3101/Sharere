@@ -99,9 +99,17 @@ pub async fn pair(state: State<'_, AppState>, id: String) -> R<PairedDevice> {
     node.pair(device_id(&id)?).await.map_err(|e| format!("{e:#}"))
 }
 
+/// Answers a pairing code. `own`: the user said it's their own device, so
+/// its files are accepted without asking.
 #[tauri::command]
-pub async fn confirm_pair(state: State<'_, AppState>, pair: String, accept: bool) -> R<bool> {
-    Ok(state.node().await?.confirm_pair(&pair, accept))
+pub async fn confirm_pair(state: State<'_, AppState>, pair: String, accept: bool, own: Option<bool>) -> R<bool> {
+    Ok(state.node().await?.confirm_pair_own(&pair, accept, own.unwrap_or(false)))
+}
+
+/// Whether files from a paired device are accepted without asking.
+#[tauri::command]
+pub async fn set_auto_accept(state: State<'_, AppState>, id: String, on: bool) -> R<bool> {
+    state.node().await?.set_auto_accept(&device_id(&id)?, on).map_err(err)
 }
 
 #[tauri::command]

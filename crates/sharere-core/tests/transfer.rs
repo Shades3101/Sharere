@@ -61,7 +61,7 @@ fn auto_confirm(n: &Node, accept: bool) -> tokio::task::JoinHandle<Vec<String>> 
             match e {
                 Event::PairCode { pair_id, code, .. } => {
                     codes.push(code);
-                    n.confirm_pair(&pair_id, accept);
+                    n.confirm_pair_own(&pair_id, accept, true);
                 }
                 Event::PairFinished { .. } => return codes,
                 _ => {}
@@ -190,6 +190,59 @@ async fn ask_mode_accept_and_decline() {
             assert!(!b.dl.join("A").join("x.txt").exists());
         }
     }
+}
+
+/// A device paired without "this is my own device" asks first; switching it
+/// to "accept without asking" applies from the next offer.
+#[tokio::test]
+async fn per_device_choice_to_ask() {
+    let a = peer("A", AcceptMode::Auto).await;
+    let b = peer("B", AcceptMode::Auto).await;
+    link(&a.node, &b.node);
+    let ca = auto_confirm(&a.node, true);
+    // B's user confirms the code but doesn't say it's their own device.
+    let mut bev = b.node.events();
+    let bn = b.node.clone();
+    let cb = tokio::spawn(async move {
+        while let Ok(e) = bev.recv().await {
+            match e {
+                Event::PairCode { pair_id, .. } => {
+                    bn.confirm_pair_own(&pair_id, true, false);
+                }
+                Event::PairFinished { .. } => return,
+                _ => {}
+            }
+        }
+    });
+    tokio::time::timeout(T, a.node.pair(b.node.id())).await.unwrap().unwrap();
+    ca.await.unwrap();
+    cb.await.unwrap();
+    assert!(!b.node.paired()[0].auto_accept, "B asks before taking A's files");
+    assert!(a.node.paired()[0].auto_accept, "A's answer is its own");
+
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("x.txt"), b"x");
+    let mut ev = b.node.events();
+    let bn = b.node.clone();
+    let responder = tokio::spawn(async move {
+        loop {
+            if let Ok(Event::Incoming { transfer }) = ev.recv().await {
+                assert!(bn.respond(&transfer.id, true));
+                return;
+            }
+        }
+    });
+    tokio::time::timeout(T, a.node.send_paths(b.node.id(), &[src.path().join("x.txt")])).await.unwrap().unwrap();
+    responder.await.unwrap();
+
+    assert!(b.node.set_auto_accept(&a.node.id(), true).unwrap());
+    assert!(b.node.paired()[0].auto_accept);
+    let mut ev = b.node.events();
+    tokio::time::timeout(T, a.node.send_paths(b.node.id(), &[src.path().join("x.txt")])).await.unwrap().unwrap();
+    while let Ok(e) = ev.try_recv() {
+        assert!(!matches!(e, Event::Incoming { .. }), "no question this time");
+    }
+    assert!(b.dl.join("x (1).txt").exists());
 }
 
 /// Simulate an interrupted transfer: the receiver already has the first

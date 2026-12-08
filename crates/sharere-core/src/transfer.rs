@@ -38,7 +38,9 @@ use crate::{
     },
     sanitize,
     shared::{Ask, CancelFlag, Shared},
-    slow, wire,
+    slow,
+    store::Store,
+    wire,
 };
 
 const CHUNK: usize = 1024 * 1024;
@@ -879,11 +881,12 @@ pub fn clean_text(s: &str) -> String {
 #[derive(Clone)]
 pub struct ReceiveHandler {
     shared: Arc<Shared>,
+    store: Arc<Store>,
 }
 
 impl ReceiveHandler {
-    pub fn new(shared: Arc<Shared>) -> Self {
-        Self { shared }
+    pub fn new(shared: Arc<Shared>, store: Arc<Store>) -> Self {
+        Self { shared, store }
     }
 }
 
@@ -895,7 +898,7 @@ impl fmt::Debug for ReceiveHandler {
 
 impl ProtocolHandler for ReceiveHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        if let Err(e) = receive(&self.shared, conn).await {
+        if let Err(e) = receive(&self.shared, &self.store, conn).await {
             debug!("receive ended: {e:#}");
         }
         Ok(())
@@ -922,12 +925,19 @@ pub fn validate_offer(o: &Offer) -> Result<(u64, u64)> {
     Ok((total, files))
 }
 
+/// Whether an offer needs a yes from the user: always when "ask before
+/// receiving" is on, otherwise when the device isn't set to be accepted
+/// without asking.
+pub fn must_ask(mode: AcceptMode, device_auto_accept: bool) -> bool {
+    mode == AcceptMode::Ask || !device_auto_accept
+}
+
 async fn decline(ctl_s: &mut SendStream, reason: &str) {
     let _ = wire::write_frame(ctl_s, &Reply::Decline { reason: reason.to_string() }).await;
     let _ = ctl_s.finish();
 }
 
-async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
+async fn receive(shared: &Arc<Shared>, store: &Store, conn: Connection) -> Result<()> {
     let peer = conn.remote_id();
     let (mut ctl_s, mut ctl_r) = tokio::time::timeout(Duration::from_secs(15), conn.accept_bi()).await??;
     let offer = tokio::time::timeout(Duration::from_secs(30), wire::read_bytes_max(&mut ctl_r, wire::MAX_FRAME))
@@ -968,8 +978,10 @@ async fn receive(shared: &Arc<Shared>, conn: Connection) -> Result<()> {
     };
 
     // Retries of an offer the user already accepted don't ask again; a
-    // different offer under the same id does.
-    let ask = shared.accept_mode() == AcceptMode::Ask && !shared.was_accepted(peer, id, digest);
+    // different offer under the same id does. The device's choice is read
+    // now, so a change applies from the next offer on.
+    let auto = store.get(&peer).is_some_and(|d| d.auto_accept);
+    let ask = must_ask(shared.accept_mode(), auto) && !shared.was_accepted(peer, id, digest);
     if ask {
         match shared.ask(id, peer, info.clone(), &conn).await {
             Ask::Accept => {}
@@ -1644,6 +1656,15 @@ pub fn cleanup_stale_partials(download_dir: &Path, in_use: &HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_gets_asked() {
+        // (global setting, device accepted without asking) -> asks
+        assert!(!must_ask(AcceptMode::Auto, true));
+        assert!(must_ask(AcceptMode::Auto, false));
+        assert!(must_ask(AcceptMode::Ask, true), "asking for every device wins");
+        assert!(must_ask(AcceptMode::Ask, false));
+    }
 
     #[test]
     fn unique_names() {

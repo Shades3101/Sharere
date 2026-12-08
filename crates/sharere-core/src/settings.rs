@@ -17,7 +17,8 @@ pub struct Settings {
     pub device_name: String,
     /// Where received files go.
     pub download_dir: PathBuf,
-    /// Ask before accepting files from paired devices.
+    /// Ask before accepting files from every paired device, even ones set
+    /// to be accepted without asking (`PairedDevice::auto_accept`).
     pub ask_before_receiving: bool,
     /// Be visible to other Sharere devices on this network.
     pub visible: bool,

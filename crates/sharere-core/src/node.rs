@@ -107,9 +107,11 @@ pub struct NodeConfig {
 /// aren't paired can never send anything.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AcceptMode {
-    /// Accept automatically (they're your own devices).
+    /// Accept automatically from devices set to (`PairedDevice::auto_accept`);
+    /// ask for the others.
     Auto,
-    /// Emit [`Event::Incoming`] and wait for [`Node::respond`].
+    /// Ask for every device: emit [`Event::Incoming`] and wait for
+    /// [`Node::respond`].
     Ask,
 }
 
@@ -182,6 +184,10 @@ pub struct Device {
     pub version: String,
     pub addrs: Vec<SocketAddr>,
     pub paired: bool,
+    /// Paired, and its files are accepted without asking (unless the
+    /// global "ask before receiving" setting is on).
+    #[serde(default)]
+    pub auto_accept: bool,
     pub online: bool,
     /// False when the device's Sharere can't receive from this one (a
     /// different protocol version): one of them needs an update.
@@ -377,7 +383,11 @@ impl Node {
             .accept(pairing::ALPN, pairing::PairHandler { shared: shared.clone(), store: store.clone(), my_id })
             .accept(
                 proto::ALPN,
-                PairedOnly { shared: shared.clone(), store: store.clone(), inner: ReceiveHandler::new(shared.clone()) },
+                PairedOnly {
+                    shared: shared.clone(),
+                    store: store.clone(),
+                    inner: ReceiveHandler::new(shared.clone(), store.clone()),
+                },
             )
             .accept(
                 bench::ALPN,
@@ -438,6 +448,11 @@ impl Node {
     }
 
     /// Applies name, download folder and accept mode without a restart.
+    /// The global accept mode now in use.
+    pub fn accept_mode(&self) -> AcceptMode {
+        self.inner.shared.accept_mode()
+    }
+
     pub fn update_settings(&self, device_name: String, download_dir: PathBuf, accept_mode: AcceptMode) {
         // Other devices see the new tag in the next announcement and ask
         // for the new name.
@@ -524,12 +539,33 @@ impl Node {
         Ok(dev)
     }
 
-    /// Answers a [`Event::PairCode`] prompt.
+    /// Answers a [`Event::PairCode`] prompt. The new device's files will
+    /// need a yes first; see [`Node::confirm_pair_own`].
     pub fn confirm_pair(&self, pair_id: &str, accept: bool) -> bool {
+        self.confirm_pair_own(pair_id, accept, false)
+    }
+
+    /// Answers a [`Event::PairCode`] prompt. With `own` (the user said it
+    /// is their own device), its files are accepted without asking.
+    pub fn confirm_pair_own(&self, pair_id: &str, accept: bool, own: bool) -> bool {
+        if accept && own && self.inner.shared.pending_pairs.lock().unwrap().contains_key(pair_id) {
+            self.inner.shared.pair_own.lock().unwrap().insert(pair_id.to_string());
+        }
         match self.inner.shared.pending_pairs.lock().unwrap().remove(pair_id) {
             Some(tx) => tx.send(accept).is_ok(),
             None => false,
         }
+    }
+
+    /// Sets whether files from a paired device are accepted without asking.
+    /// Applies from the next offer; one already waiting for an answer keeps
+    /// waiting. Returns false if the device isn't paired.
+    pub fn set_auto_accept(&self, id: &EndpointId, auto_accept: bool) -> Result<bool> {
+        let found = self.inner.store.set_auto_accept(id, auto_accept)?;
+        if found {
+            self.inner.shared.emit(Event::PairedChanged);
+        }
+        Ok(found)
     }
 
     /// Removes a paired device. It can no longer send to this device, and
@@ -1054,6 +1090,7 @@ impl Node {
                     version: n.map(|n| n.version.clone()).unwrap_or_default(),
                     addrs: n.map(|n| n.addrs.clone()).unwrap_or(p.last_addrs),
                     paired: true,
+                    auto_accept: p.auto_accept,
                     online: n.is_some(),
                     compatible: n.is_none_or(|n| n.can_receive),
                 },
@@ -1067,6 +1104,7 @@ impl Node {
                 version: n.version,
                 addrs: n.addrs,
                 paired: false,
+                auto_accept: false,
                 online: true,
                 compatible: n.can_receive,
             });

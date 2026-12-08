@@ -85,6 +85,7 @@ fn main() {
             commands::journal,
             commands::pair,
             commands::confirm_pair,
+            commands::set_auto_accept,
             commands::forget,
             commands::send_paths,
             commands::pick,

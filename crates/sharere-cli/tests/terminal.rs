@@ -231,3 +231,95 @@ async fn answer_after_fg(script: &str, suspend: bool) {
     confirm.abort();
     other.shutdown().await;
 }
+
+/// Reads whether `listen`'s data folder accepts `id`'s files without asking.
+fn auto_accept_in(data: &Path, id: EndpointId) -> Option<bool> {
+    let list: Vec<sharere_core::PairedDevice> =
+        serde_json::from_slice(&std::fs::read(data.join("devices.json")).ok()?).ok()?;
+    list.into_iter().find(|d| d.id == id).map(|d| d.auto_accept)
+}
+
+/// After pairing, `listen` asks whether the device is the user's own; "no"
+/// means its files need a yes, and answering "a" to an offer accepts this
+/// one and every later one without asking.
+#[tokio::test(flavor = "multi_thread")]
+async fn listen_asks_per_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("cli-data");
+    let save = dir.path().join("cli-dl");
+    let (window, programs) = open_terminal();
+    let cli = Path::new(env!("CARGO_BIN_EXE_sharere-cli"));
+    let mut bash = shell(
+        programs,
+        r#"exec "$CLI" --data-dir "$DATA" --name "Terminal test" listen --save-to "$SAVE""#,
+        &[("CLI", cli), ("DATA", &data), ("SAVE", &save)],
+    );
+    let _cleanup = Cleanup(vec![bash.id() as i32]);
+    let screen = Screen::default();
+    let mut reader = window.try_clone().unwrap();
+    let shown = screen.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = reader.read(&mut buf) {
+            shown.0.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+    let mut keyboard = window;
+
+    let text = screen.wait_for("Device ID: ").await;
+    let id: EndpointId = text.split("Device ID: ").nth(1).unwrap().lines().next().unwrap().trim().parse().unwrap();
+    let port: u16 = std::fs::read_to_string(data.join("port")).unwrap().trim().parse().unwrap();
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let mut c = test_config(other_dir.path().join("data"));
+    c.device_name = "Other laptop".into();
+    c.download_dir = other_dir.path().join("dl");
+    let other = Node::start(c).await.unwrap();
+    other.remember_addrs(id, &[SocketAddr::from(([127, 0, 0, 1], port))]);
+    let mut events = other.events();
+    let confirm = {
+        let other = other.clone();
+        tokio::spawn(async move {
+            while let Ok(e) = events.recv().await {
+                if let Event::PairCode { pair_id, .. } = e {
+                    other.confirm_pair(&pair_id, true);
+                }
+            }
+        })
+    };
+    let pairing = {
+        let other = other.clone();
+        tokio::spawn(async move { other.pair(id).await })
+    };
+    screen.wait_for("Does the other screen show the code").await;
+    keyboard.write_all(b"y\n").unwrap();
+    tokio::time::timeout(T, pairing).await.unwrap().unwrap().unwrap();
+    screen.wait_for("Is Other laptop your own device?").await;
+    keyboard.write_all(b"n\n").unwrap();
+    screen.wait_for("will ask before accepting files from Other laptop").await;
+    assert_eq!(auto_accept_in(&data, other.id()), Some(false));
+
+    let src = other_dir.path().join("x.txt");
+    std::fs::write(&src, b"x").unwrap();
+    let send = {
+        let other = other.clone();
+        let src = src.clone();
+        tokio::spawn(async move { other.send_paths(id, &[src]).await })
+    };
+    screen.wait_for("[y/N/a]").await;
+    keyboard.write_all(b"a\n").unwrap();
+    tokio::time::timeout(T, send).await.unwrap().unwrap().unwrap();
+    screen.wait_for("Files from Other laptop will be accepted without asking").await;
+    assert_eq!(auto_accept_in(&data, other.id()), Some(true));
+    assert!(save.join("x.txt").exists());
+
+    // The next offer arrives without a question.
+    tokio::time::timeout(T, other.send_paths(id, &[src])).await.unwrap().unwrap();
+    assert!(save.join("x (1).txt").exists());
+    assert_eq!(screen.text().matches("[y/N/a]").count(), 1, "{}", screen.text());
+
+    let _ = bash.kill();
+    let _ = bash.wait();
+    confirm.abort();
+    other.shutdown().await;
+}

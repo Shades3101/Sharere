@@ -37,7 +37,8 @@ enum Cmd {
     Id,
     /// Run, stay visible to other devices and receive files (Ctrl-C to stop).
     Listen {
-        /// Ask before accepting files, even from paired devices.
+        /// Ask before accepting files from every device, even ones set to
+        /// be accepted without asking.
         #[arg(long)]
         ask: bool,
         /// Where to save received files (default: Downloads/Sharere).
@@ -62,6 +63,16 @@ enum Cmd {
     },
     /// Remove a paired device.
     Forget {
+        /// Device ID, or a unique prefix / device name.
+        target: String,
+    },
+    /// Accept files from a paired device without asking.
+    Trust {
+        /// Device ID, or a unique prefix / device name.
+        target: String,
+    },
+    /// Ask before accepting files from a paired device.
+    Untrust {
         /// Device ID, or a unique prefix / device name.
         target: String,
     },
@@ -130,6 +141,8 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Trust { target } => set_trust(&node, &target, true).await,
+        Cmd::Untrust { target } => set_trust(&node, &target, false).await,
         Cmd::Bench { target, mb, streams } => run_bench(&node, &target, mb, streams).await,
     };
     node.shutdown().await;
@@ -138,14 +151,41 @@ async fn main() -> Result<()> {
 
 enum Prompt {
     Transfer(TransferInfo),
-    Pair { id: String, peer_name: String, code: String },
+    Pair {
+        id: String,
+        peer: EndpointId,
+        peer_name: String,
+        code: String,
+    },
+    /// Asked after pairing: accept the new device's files without asking?
+    Trust {
+        peer: EndpointId,
+        peer_name: String,
+    },
+}
+
+/// An answer typed to a prompt.
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    No,
+    Yes,
+    /// Yes, and accept this device's files without asking from now on.
+    Always,
+}
+
+fn parse_answer(line: &str, always_allowed: bool) -> Answer {
+    match line.trim().to_lowercase().as_str() {
+        "y" | "yes" => Answer::Yes,
+        "a" | "always" if always_allowed => Answer::Always,
+        _ => Answer::No,
+    }
 }
 
 impl Prompt {
     fn show(&self) {
         match self {
             Prompt::Transfer(t) => println!(
-                "\n{} wants to send {}{} ({}). Accept? [y/N]",
+                "\n{} wants to send {}{} ({}). Accept? [y/N/a]  (a = always accept from this device)",
                 t.peer_name,
                 describe(t),
                 if t.has_text && t.files + t.folders > 0 { " + a message" } else { "" },
@@ -155,7 +195,35 @@ impl Prompt {
                 println!("\n{peer_name} wants to pair with this device.");
                 println!("Does the other screen show the code {code}? [y/N]");
             }
+            Prompt::Trust { peer_name, .. } => trust_question(peer_name),
         }
+    }
+}
+
+fn trust_question(peer_name: &str) {
+    println!("Is {peer_name} your own device? Accept its files without asking? [y/N]");
+}
+
+async fn set_trust(node: &Node, target: &str, trust: bool) -> Result<()> {
+    let id = resolve(node, target).await?;
+    let name = node.paired().into_iter().find(|d| d.id == id).map(|d| d.name).unwrap_or_else(|| short(&id));
+    if !node.set_auto_accept(&id, trust)? {
+        bail!("{} isn't paired", short(&id));
+    }
+    if trust {
+        println!("{}", trusted_text(node, &name));
+    } else {
+        println!("Sharere will ask before accepting files from {name}.");
+    }
+    Ok(())
+}
+
+/// What to say after a device is set to accept files without asking.
+fn trusted_text(node: &Node, name: &str) -> String {
+    if node.accept_mode() == AcceptMode::Ask {
+        format!("Saved. Sharere still asks for files from {name}, because it is set to ask for every device.")
+    } else {
+        format!("Files from {name} will be accepted without asking.")
     }
 }
 
@@ -221,6 +289,9 @@ async fn listen(node: &Node) -> Result<()> {
     let mut queue: VecDeque<Prompt> = VecDeque::new();
     // Offers the user just declined (their "declined" event needs no note).
     let mut declined: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Pairings this user confirmed, by pair id: once they finish, ask
+    // whether the device is their own.
+    let mut confirmed: std::collections::HashMap<String, (EndpointId, String)> = std::collections::HashMap::new();
     let mut shown = false;
     let mut last_print = std::time::Instant::now();
     loop {
@@ -248,13 +319,29 @@ async fn listen(node: &Node) -> Result<()> {
                 if !shown {
                     continue;
                 }
-                let yes = matches!(line.trim(), "y" | "Y" | "yes");
-                match queue.pop_front() {
+                let front = queue.pop_front();
+                let answer = parse_answer(&line, matches!(front, Some(Prompt::Transfer(_))));
+                let yes = answer != Answer::No;
+                match front {
                     Some(Prompt::Transfer(t)) => {
                         if !yes { declined.insert(t.id.clone()); }
+                        if answer == Answer::Always {
+                            always(node, t.peer, &t.peer_name);
+                        }
                         node.respond(&t.id, yes);
                     }
-                    Some(Prompt::Pair { id, .. }) => { node.confirm_pair(&id, yes); }
+                    Some(Prompt::Pair { id, peer, peer_name, .. }) => {
+                        if node.confirm_pair(&id, yes) && yes {
+                            confirmed.insert(id, (peer, peer_name));
+                        }
+                    }
+                    Some(Prompt::Trust { peer, peer_name }) => {
+                        shown = false;
+                        if yes { always(node, peer, &peer_name); } else {
+                            println!("OK. Sharere will ask before accepting files from {peer_name}.");
+                        }
+                        continue;
+                    }
                     None => {}
                 }
                 shown = false;
@@ -272,8 +359,8 @@ async fn listen(node: &Node) -> Result<()> {
                             None => queue.push_back(Prompt::Transfer(transfer)),
                         }
                     }
-                    Event::PairCode { pair_id, peer_name, code, .. } => {
-                        queue.push_back(Prompt::Pair { id: pair_id, peer_name, code });
+                    Event::PairCode { pair_id, peer, peer_name, code } => {
+                        queue.push_back(Prompt::Pair { id: pair_id, peer, peer_name, code });
                     }
                     Event::PairFinished { pair_id, success, error, .. } => {
                         // Drop the prompt if the other side gave up first.
@@ -282,8 +369,12 @@ async fn listen(node: &Node) -> Result<()> {
                         if front {
                             shown = false;
                         }
+                        let mine = confirmed.remove(&pair_id);
                         if success {
                             println!("Paired!");
+                            if let Some((peer, peer_name)) = mine {
+                                queue.push_back(Prompt::Trust { peer, peer_name });
+                            }
                         } else {
                             println!("Pairing didn't complete: {}", clean_text(&error.unwrap_or_default()));
                         }
@@ -405,12 +496,25 @@ async fn devices(node: &Node, wait: u64) -> Result<()> {
     Ok(())
 }
 
+/// Sets a device to be accepted without asking, and says so.
+fn always(node: &Node, peer: EndpointId, peer_name: &str) {
+    match node.set_auto_accept(&peer, true) {
+        Ok(true) => println!("OK. {}", trusted_text(node, peer_name)),
+        Ok(false) => println!("{peer_name} isn't paired any more."),
+        Err(e) => println!("Couldn't save that: {e:#}"),
+    }
+}
+
 fn device_line(d: &sharere_core::Device) -> String {
     format!(
         "{} ({}) — {}{}{}",
         d.name,
         d.os,
-        if d.paired { "paired" } else { "not paired" },
+        match (d.paired, d.auto_accept) {
+            (false, _) => "not paired",
+            (true, true) => "paired, accepts files without asking",
+            (true, false) => "paired, asks before accepting files",
+        },
         if d.online { ", online" } else { ", offline" },
         if d.online && !d.compatible {
             format!(", Sharere {} can't receive from this version", d.version)
@@ -437,6 +541,18 @@ async fn pair(node: &Node, target: &str) -> Result<()> {
                 wanted.store(false, Ordering::SeqCst);
                 let dev = r??;
                 println!("Paired with {}! You can now send files to it.", dev.name);
+                // Asked only now, so the answer can't be mistaken for the
+                // code question; only this side's answer counts.
+                trust_question(&dev.name);
+                wanted.store(true, Ordering::SeqCst);
+                let line = input.recv().await;
+                wanted.store(false, Ordering::SeqCst);
+                if parse_answer(line.as_deref().unwrap_or(""), false) == Answer::Yes {
+                    always(node, dev.id, &dev.name);
+                } else {
+                    println!("OK. Sharere will ask before accepting files from {}.", dev.name);
+                    println!("To change this later: sharere-cli trust \"{}\"", dev.name);
+                }
                 return Ok(());
             }
             line = input.recv(), if prompt.is_some() => {
@@ -545,4 +661,28 @@ fn size(b: u64) -> String {
 
 fn short(id: &EndpointId) -> String {
     id.to_string()[..10].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers() {
+        assert_eq!(parse_answer(" Y ", true), Answer::Yes);
+        assert_eq!(parse_answer("yes", false), Answer::Yes);
+        assert_eq!(parse_answer("a", true), Answer::Always);
+        assert_eq!(parse_answer("Always", true), Answer::Always);
+        assert_eq!(parse_answer("a", false), Answer::No, "only where offered");
+        assert_eq!(parse_answer("", true), Answer::No);
+        assert_eq!(parse_answer("nope", true), Answer::No);
+    }
+
+    #[test]
+    fn trust_commands_parse() {
+        let cli = Cli::try_parse_from(["sharere-cli", "trust", "laptop"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Trust { target } if target == "laptop"));
+        let cli = Cli::try_parse_from(["sharere-cli", "untrust", "laptop"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Untrust { target } if target == "laptop"));
+    }
 }

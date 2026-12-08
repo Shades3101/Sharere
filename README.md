@@ -16,7 +16,9 @@ internet.
    window keeps it running.
 2. **Pair once.** The other laptop appears under **Nearby**. Click **Pair**.
    Both screens show the same 6-digit code. Check that it matches and click
-   **Codes match** on both.
+   **Codes match** on both. If the other laptop is yours, also tick
+   **This is my own device**: its files then arrive without a question.
+   Otherwise Sharere asks you before taking files from it.
 3. **Send.** Drag files or folders onto a device, or click the device and
    choose *Send files…*, *Send a folder…* or *Send what I copied*. The tray
    menu also has **Send files to ▸**. Or copy something (files, an image, a
@@ -35,12 +37,20 @@ Received text is copied straight to your clipboard.
 ### Settings
 
 - **This device's name**: what your other laptops see.
-- **Ask before receiving files**: off by default, because only *your paired*
-  devices can send to you.
+- **Ask before receiving files from every device**: off by default. Only
+  paired devices can send to you, and each paired device has its own choice
+  (see below). Turn this on to be asked every time, even for devices set to
+  accept without asking.
 - **Visible to my devices on this network**: turn this off on public Wi-Fi.
   While it is off, Sharere stays silent towards unknown devices and refuses
   pairing requests; your already-paired devices still work.
 - **Open Sharere when I log in**.
+
+Each paired device has **Accept files without asking** in its menu (click
+the device). A new pairing starts with it off, unless you ticked *This is my
+own device*. When files arrive from a device that asks, the question also
+offers **Always accept from …**. Devices paired with an older version keep
+accepting without asking, as before.
 
 Settings also has **Quit Sharere** (useful on Linux desktops without a tray).
 
@@ -68,7 +78,7 @@ command-line tool); use `--data-dir` to run a separate test identity.
 | Piece | What it does |
 |---|---|
 | `crates/sharere-core` | All the logic, without any UI. It runs one [iroh](https://iroh.computer) QUIC endpoint per device with relays disabled, and finds other devices with mDNS (`_sharere._udp.local`). |
-| `crates/sharere-cli` | The `sharere-cli` command-line tool: `listen`, `pair`, `send`, `devices`, `forget`, `bench`. |
+| `crates/sharere-cli` | The `sharere-cli` command-line tool: `listen`, `pair`, `send`, `devices`, `trust`, `untrust`, `forget`, `bench`. |
 | `apps/desktop` | The Tauri 2 desktop app. The window is only for display. File data never goes through it. |
 | `apps/desktop/web` | The window: React, TypeScript, Tailwind CSS and [shadcn/ui](https://ui.shadcn.com), built with Vite into `apps/desktop/dist`, which the app embeds. |
 
@@ -205,10 +215,16 @@ be updated automatically and need a manual reinstall.
 sharere-cli listen
 # laptop B
 sharere-cli devices            # find laptop A
-sharere-cli pair "Laptop A"    # confirm the code on both
+sharere-cli pair "Laptop A"    # confirm the code on both, then say if it's yours
 sharere-cli send "Laptop A" ~/Movies/video.mp4 ~/Documents/Project
 sharere-cli bench "Laptop A"   # raw network speed
 ```
+
+`sharere-cli devices` shows, for each paired device, whether it asks before
+accepting files. `sharere-cli trust "Laptop A"` accepts its files without
+asking; `sharere-cli untrust "Laptop A"` asks first again. When `listen` asks
+about incoming files, answer `a` to accept them and every later offer from
+that device. `listen --ask` asks for every device.
 
 To run two copies on one machine for testing, give each its own
 `--data-dir`.

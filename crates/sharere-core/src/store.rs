@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tracing::warn;
 
+/// Addresses kept per paired device.
+const MAX_ADDRS: usize = 4;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedDevice {
     pub id: EndpointId,
@@ -93,9 +96,16 @@ impl Store {
         self.modify(|list| {
             let Some(d) = list.iter_mut().find(|d| d.id == *id) else { return false };
             let mut changed = false;
-            if !addrs.is_empty() && d.last_addrs != addrs {
-                d.last_addrs = addrs.to_vec();
-                changed = true;
+            // Newest first, older ones kept (a few): a laptop met at home
+            // and on its own hotspot is found again at either.
+            if !addrs.is_empty() {
+                let mut merged = addrs.to_vec();
+                merged.extend(d.last_addrs.iter().copied().filter(|a| !addrs.contains(a)));
+                merged.truncate(MAX_ADDRS);
+                if d.last_addrs != merged {
+                    d.last_addrs = merged;
+                    changed = true;
+                }
             }
             if let Some(n) = name {
                 if d.name != n {
@@ -174,6 +184,10 @@ mod tests {
         assert_eq!(list[0].name, "a");
         assert_eq!(list[1].name, "renamed");
         assert_eq!(list[1].last_addrs.len(), 1);
+        // A new address goes first; the old one is kept.
+        s2.seen(&dev(1, "").id, None, &["192.168.137.1:5000".parse().unwrap()]).unwrap();
+        let addrs = s2.list().into_iter().find(|d| d.name == "renamed").unwrap().last_addrs;
+        assert_eq!(addrs, ["192.168.137.1:5000".parse().unwrap(), "10.0.0.2:5000".parse().unwrap()]);
         assert!(s2.remove(&dev(2, "").id).unwrap());
         assert_eq!(Store::open(dir.path()).unwrap().list().len(), 1);
     }

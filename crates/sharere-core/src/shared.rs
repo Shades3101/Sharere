@@ -134,6 +134,11 @@ pub struct Shared {
     pub pairing_aborts: Mutex<u32>,
     /// How far files of interrupted transfers were checked (see `hashmemo`).
     pub memo: crate::hashmemo::HashMemo,
+    /// Paired devices that said hello to us, and the address they came
+    /// from: greeted back, so a device we couldn't find ourselves (on a
+    /// laptop's hotspot, mDNS can miss it) still shows up.
+    pub knocks: Mutex<HashMap<EndpointId, std::net::SocketAddr>>,
+    pub knocked: Notify,
 }
 
 impl Shared {
@@ -161,6 +166,8 @@ impl Shared {
             pairing_busy: tokio::sync::Mutex::new(()),
             pairing_aborts: Mutex::new(0),
             memo: Default::default(),
+            knocks: Mutex::new(HashMap::new()),
+            knocked: Notify::new(),
         })
     }
 

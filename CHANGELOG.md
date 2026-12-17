@@ -7,6 +7,17 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-17
+
+### Fixed
+- On a laptop's own hotspot (Windows Mobile hotspot, say), a paired
+  laptop could stay "offline": the hotspot's network announcements didn't
+  always reach the other laptop. Sharere now also tries a paired device
+  at the network's gateway (the laptop sharing the hotspot is the
+  gateway) on that device's usual port, and when a paired device says
+  hello, answers it at once where it came from. Paired devices also keep
+  a few recent addresses (home Wi-Fi and hotspot), not only the last one.
+
 ## [0.4.0] - 2026-12-08
 
 ### Added
@@ -155,7 +166,8 @@ First release: sharing between your own laptops on the same network.
 - Bug check before release: 6 review rounds, fuzzing, stress and property
   tests, dependency scan. See [docs/BUGCHECK.md](docs/BUGCHECK.md).
 
-[Unreleased]: https://github.com/Shades3101/Sharere/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Shades3101/Sharere/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Shades3101/Sharere/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Shades3101/Sharere/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Shades3101/Sharere/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/Shades3101/Sharere/compare/v0.2.1...v0.2.2

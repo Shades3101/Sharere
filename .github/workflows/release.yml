@@ -64,10 +64,12 @@ jobs:
             os: macos-latest
             bundles: app,dmg
             platform: darwin-aarch64
-          # Built on Apple silicon for Intel: GitHub's Intel Macs took about
-          # 20 minutes for what Apple silicon builds in 5-7.
+          # Built on GitHub's Intel Macs: slower (about 20 minutes, against
+          # 5-7 on Apple silicon), but a separate pool of machines. With both
+          # Mac builds on Apple silicon, GitHub's shortage of those machines
+          # cancelled one build in most releases.
           - name: macos-intel
-            os: macos-latest
+            os: macos-15-intel
             target: x86_64-apple-darwin
             bundles: app,dmg
             platform: darwin-x86_64

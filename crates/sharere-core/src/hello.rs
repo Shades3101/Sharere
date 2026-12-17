@@ -121,15 +121,20 @@ pub async fn query(endpoint: &Endpoint, addr: EndpointAddr, my_name: &str) -> Re
     send.finish()?;
     let reply = wire::read_bytes_max(&mut recv, MAX_HELLO).await?.context("peer closed the stream unexpectedly")?;
     let reply = Hello::decode(&reply)?;
-    let used = conn.paths().iter().find(|p| p.is_selected()).and_then(|p| match p.remote_addr() {
-        iroh::TransportAddr::Ip(a) => Some(*a),
-        _ => None,
-    });
+    let used = selected_ip(&conn);
     conn.close(0u32.into(), b"bye");
     if conn.remote_id() != id {
         bail!("connected to the wrong device");
     }
     Ok((reply.sanitized(), used))
+}
+
+/// The IP address the connection currently uses on the other side.
+fn selected_ip(conn: &iroh::endpoint::Connection) -> Option<SocketAddr> {
+    conn.paths().iter().find(|p| p.is_selected()).and_then(|p| match p.remote_addr() {
+        iroh::TransportAddr::Ip(a) => Some(*a),
+        _ => None,
+    })
 }
 
 #[derive(Clone)]
@@ -173,6 +178,16 @@ impl ProtocolHandler for HelloHandler {
             anyhow::Ok(())
         })
         .await;
+        if matches!(res, Ok(Ok(()))) && self.store.is_paired(&conn.remote_id()) {
+            if let Some(from) = selected_ip(&conn) {
+                let mut knocks = self.shared.knocks.lock().unwrap();
+                if knocks.len() < 64 {
+                    knocks.insert(conn.remote_id(), from);
+                }
+                drop(knocks);
+                self.shared.knocked.notify_one();
+            }
+        }
         conn.close(0u32.into(), b"bye");
         match res {
             Ok(Err(e)) => Err(AcceptError::from_boxed(e.into())),

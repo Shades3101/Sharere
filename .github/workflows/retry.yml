@@ -1,0 +1,31 @@
+# Re-runs jobs GitHub cancelled because no machine was free ("The job was
+# not acquired by Runner ... capacity constraints"), up to 2 more times.
+# Real failures are left alone: only runs with a cancelled job are retried.
+name: Retry cancelled jobs
+
+on:
+  workflow_run:
+    workflows: [CI, Build installers]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: github.event.workflow_run.run_attempt < 3 && contains(fromJSON('["failure","cancelled"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Re-run cancelled jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+        run: |
+          cancelled=$(gh api "repos/$REPO/actions/runs/$RUN/jobs" --jq '[.jobs[] | select(.conclusion == "cancelled")] | length')
+          if [ "$cancelled" -gt 0 ]; then
+            echo "$cancelled job(s) cancelled: re-running"
+            gh run rerun "$RUN" --repo "$REPO" --failed
+          else
+            echo "No cancelled jobs: nothing to retry"
+          fi

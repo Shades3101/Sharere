@@ -1438,3 +1438,49 @@ async fn devices_that_left_are_removed_even_if_the_notice_was_lost() {
     }
     a.shutdown().await;
 }
+
+/// On a laptop's own hotspot mDNS can miss a device. A paired device that
+/// says hello is greeted back where it came from, so both sides show each
+/// other even when only one of them knows where the other is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_device_that_says_hello_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    // Separate discovery groups: mDNS can't help here.
+    let cfg = |name: &str, group: &str, port: u16| {
+        let mut c = test_config(dir.path().join(name));
+        c.device_name = name.into();
+        c.download_dir = dir.path().join(format!("{name}-dl"));
+        c.mdns_service = group.into();
+        c.port = port;
+        c
+    };
+    let a = Node::start(cfg("A", "sharere-test-a", 0)).await.unwrap();
+    let b = Node::start(cfg("B", "sharere-test-b", 0)).await.unwrap();
+    pair_up(&a, &b).await;
+    let b_id = b.id();
+    b.shutdown().await;
+    drop(b);
+    // B comes back on another port: A's saved address for it is stale.
+    let port = loop {
+        let p = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        if p != a.local_addrs()[0].port() {
+            break p;
+        }
+    };
+    let b = Node::start(cfg("B", "sharere-test-b", port)).await.unwrap();
+    assert_eq!(b.id(), b_id);
+    b.remember_addrs(a.id(), &[loopback(&a)]);
+    let mut devs = a.devices();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if devs.borrow().get(&b_id).is_some_and(|d| d.online) {
+                return;
+            }
+            devs.changed().await.unwrap();
+        }
+    })
+    .await
+    // B says hello after its first 15 s pause; A answers at once (its own
+    // retries alone would take longer).
+    .expect("A must see B after B said hello");
+}

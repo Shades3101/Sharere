@@ -898,7 +898,14 @@ impl Node {
     async fn run_probe(self) {
         let mut round = 0u32;
         loop {
-            tokio::time::sleep(PROBE_INTERVAL).await;
+            let knocked = tokio::select! {
+                _ = tokio::time::sleep(PROBE_INTERVAL) => false,
+                _ = self.inner.shared.knocked.notified() => true,
+            };
+            if knocked {
+                self.greet_knocks().await;
+                continue;
+            }
             round = round.wrapping_add(1);
             let recheck = round.is_multiple_of(RECHECK_EVERY);
             let nearby = self.inner.nearby_tx.borrow().clone();
@@ -909,6 +916,7 @@ impl Node {
                 m.len() != before
             });
             let mut checks = tokio::task::JoinSet::new();
+            let gateways = gateways();
             for dev in self.inner.store.list() {
                 let node = self.clone();
                 match nearby.get(&dev.id) {
@@ -927,8 +935,9 @@ impl Node {
                     // Not seen: try where it was last (or let iroh look it
                     // up), less and less often while it doesn't answer.
                     None if self.retry_due(&dev.id) => {
+                        let addrs = with_gateway_guesses(&dev.last_addrs, &gateways);
                         checks.spawn(async move {
-                            let ok = node.greet(dev.id, dev.last_addrs.clone(), true, None).await;
+                            let ok = node.greet(dev.id, addrs, true, None).await;
                             node.note_try(dev.id, ok);
                         });
                     }
@@ -955,6 +964,30 @@ impl Node {
             }
             while checks.join_next().await.is_some() {}
         }
+    }
+
+    /// Greets back paired devices that said hello to us but that we don't
+    /// see yet, at the address their hello came from.
+    async fn greet_knocks(&self) {
+        let knocks: Vec<_> = self.inner.shared.knocks.lock().unwrap().drain().collect();
+        let nearby = self.inner.nearby_tx.borrow().clone();
+        let mut checks = tokio::task::JoinSet::new();
+        for (id, from) in knocks {
+            if nearby.contains_key(&id) {
+                continue;
+            }
+            let Some(dev) = self.inner.store.list().into_iter().find(|d| d.id == id) else { continue };
+            // New news: don't wait out the pause after an earlier try.
+            self.inner.last_greet.lock().unwrap().remove(&id);
+            let mut addrs = vec![from];
+            addrs.extend(dev.last_addrs.iter().copied().filter(|a| *a != from));
+            let node = self.clone();
+            checks.spawn(async move {
+                let ok = node.greet(id, addrs, true, None).await;
+                node.note_try(id, ok);
+            });
+        }
+        while checks.join_next().await.is_some() {}
     }
 
     /// Whether a device that didn't answer is due for another try.
@@ -1156,6 +1189,39 @@ fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
     Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
+/// The gateways of this computer's networks (private IPv4 only). When a
+/// laptop shares its own hotspot it is the gateway there, so a paired
+/// device that can't be found is also tried at each gateway, on its usual
+/// port. Safe to guess: a connection only counts if the device proves its
+/// key.
+fn gateways() -> Vec<std::net::Ipv4Addr> {
+    let mut out: Vec<std::net::Ipv4Addr> = netdev::get_interfaces()
+        .into_iter()
+        .filter_map(|i| i.gateway)
+        .flat_map(|g| g.ipv4)
+        .filter(|ip| ip.is_private())
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(4);
+    out
+}
+
+/// `known` plus each gateway at the ports `known` uses.
+fn with_gateway_guesses(known: &[SocketAddr], gateways: &[std::net::Ipv4Addr]) -> Vec<SocketAddr> {
+    let mut out = known.to_vec();
+    let ports: BTreeSet<u16> = known.iter().map(|a| a.port()).collect();
+    for g in gateways {
+        for p in &ports {
+            let a = SocketAddr::from((*g, *p));
+            if !out.contains(&a) {
+                out.push(a);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     /// The tag changes exactly when what the hello says changes.
@@ -1247,5 +1313,16 @@ mod tests {
         assert!(format!("{err:#}").contains("already running"), "{err:#}");
         a.shutdown().await;
         Node::start(c).await.expect("free again after the first one stops").shutdown().await;
+    }
+
+    #[test]
+    fn gateways_are_tried_at_the_devices_port() {
+        let known: Vec<SocketAddr> = vec!["192.168.29.251:29510".parse().unwrap()];
+        let gw = ["192.168.137.1".parse().unwrap(), "192.168.29.251".parse().unwrap()];
+        let all = with_gateway_guesses(&known, &gw);
+        let want: Vec<SocketAddr> =
+            vec!["192.168.29.251:29510".parse().unwrap(), "192.168.137.1:29510".parse().unwrap()];
+        assert_eq!(all, want);
+        assert!(with_gateway_guesses(&[], &gw).is_empty(), "no known port: nothing to guess");
     }
 }

@@ -64,12 +64,12 @@ jobs:
             os: macos-latest
             bundles: app,dmg
             platform: darwin-aarch64
-          # Built on GitHub's Intel Macs: slower (about 20 minutes, against
-          # 5-7 on Apple silicon), but a separate pool of machines. With both
-          # Mac builds on Apple silicon, GitHub's shortage of those machines
-          # cancelled one build in most releases.
+          # Built on Apple silicon for Intel: GitHub's Intel Macs take about
+          # 20 minutes for what Apple silicon builds in 5. When GitHub has no
+          # Apple silicon machine free and cancels the job, retry.yml runs
+          # it again.
           - name: macos-intel
-            os: macos-15-intel
+            os: macos-latest
             target: x86_64-apple-darwin
             bundles: app,dmg
             platform: darwin-x86_64

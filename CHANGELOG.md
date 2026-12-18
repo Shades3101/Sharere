@@ -7,6 +7,16 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-18
+
+### Added
+- Send what you copied: press ⌘V (Ctrl+V on Windows and Linux) in the
+  Sharere window, or choose "Send what I copied" on a device. Files or
+  folders copied in Finder or Explorer are sent as they are; an image (a
+  screenshot, "Copy image" in a browser) is sent as a PNG file; text is
+  sent as a message, as before. With one device online it goes straight
+  there; otherwise Sharere asks which device.
+
 ## [0.4.1] - 2026-12-17
 
 ### Fixed
@@ -166,7 +176,8 @@ First release: sharing between your own laptops on the same network.
 - Bug check before release: 6 review rounds, fuzzing, stress and property
   tests, dependency scan. See [docs/BUGCHECK.md](docs/BUGCHECK.md).
 
-[Unreleased]: https://github.com/Shades3101/Sharere/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/Shades3101/Sharere/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Shades3101/Sharere/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Shades3101/Sharere/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Shades3101/Sharere/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Shades3101/Sharere/compare/v0.2.2...v0.3.0

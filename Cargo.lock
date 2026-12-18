@@ -5209,7 +5209,7 @@ dependencies = [
 
 [[package]]
 name = "sharere-cli"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5223,7 +5223,7 @@ dependencies = [
 
 [[package]]
 name = "sharere-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -5251,9 +5251,12 @@ dependencies = [
 
 [[package]]
 name = "sharere-desktop"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
+ "arboard",
+ "chrono",
+ "png",
  "serde",
  "serde_json",
  "sharere-core",

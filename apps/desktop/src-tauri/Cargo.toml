@@ -19,6 +19,11 @@ tauri-plugin-dialog = "=2.9.0"
 tauri-plugin-clipboard-manager = "=2.5.0"
 tauri-plugin-opener = "=2.7.3"
 tauri-plugin-updater = "=2.14.1"
+# Clipboard files and images (the clipboard plugin reads only text): the
+# versions already used by the clipboard plugin and Tauri.
+arboard = "=3.7.0"
+png = "=0.18.1"
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 tokio.workspace = true
 anyhow.workspace = true
 serde.workspace = true

@@ -155,6 +155,32 @@ async function run() {
   document.getElementById("set-diag").click();
   await sleep(100);
   check("diagnostics copied", typeof window.copied === "string" && window.copied.includes("recent log"), String(window.copied));
+  // Cmd/Ctrl+V sends what was copied.
+  for (const d of document.querySelectorAll("dialog[open]")) d.close();
+  const paste = (target = document.body) =>
+    target.dispatchEvent(new KeyboardEvent("keydown", { key: "v", metaKey: true, bubbles: true }));
+  window.clip = { kind: "image", paths: ["/data/clipboard/Clipboard image x.png"] };
+  let sends = pendingSends.length;
+  paste();
+  await sleep(150);
+  const img = pendingSends.at(-1);
+  check("⌘V sends a copied image to the only device that can receive",
+    pendingSends.length === sends + 1 && img.args.id === "aa11" && img.args.paths[0].endsWith(".png"), JSON.stringify(img && img.args));
+  window.clip = { kind: "text" };
+  paste();
+  await sleep(150);
+  check("⌘V sends copied text as a message", count("send_clipboard") === 1, `send_clipboard x${count("send_clipboard")}`);
+  sends = pendingSends.length;
+  const field = document.querySelector("input");
+  const askedBefore = count("clipboard_contents");
+  paste(field);
+  await sleep(150);
+  check("⌘V in a text field pastes text, doesn't send", count("clipboard_contents") === askedBefore && pendingSends.length === sends);
+  window.clip = null;
+  paste();
+  await sleep(150);
+  const t = [...document.querySelectorAll(".toast")].at(-1);
+  check("an empty clipboard says what to copy", t && t.textContent.includes("Copy files, an image or some text"), t && t.textContent);
   report();
 }
 function report() {

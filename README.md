@@ -18,8 +18,10 @@ internet.
    Both screens show the same 6-digit code. Check that it matches and click
    **Codes match** on both.
 3. **Send.** Drag files or folders onto a device, or click the device and
-   choose *Send files…*, *Send a folder…* or *Send clipboard text*. The tray
-   menu also has **Send files to ▸**. Or right-click them where they are:
+   choose *Send files…*, *Send a folder…* or *Send what I copied*. The tray
+   menu also has **Send files to ▸**. Or copy something (files, an image, a
+   screenshot or text) and press **⌘V** (**Ctrl+V**) in the Sharere window.
+   Or right-click them where they are:
    - **Windows:** **Send to › Sharere** (on Windows 11 under *Show more
      options*).
    - **macOS:** **Open With › Sharere**. Sharere is never made the default

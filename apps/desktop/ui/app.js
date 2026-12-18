@@ -20,7 +20,7 @@ const state = {
   pair: null,             // current pairing dialog state
   cancelledPairs: new Set(), // peers whose pairing the user cancelled while connecting
   menuDevice: null,
-  choosing: null,         // paths waiting for "send to which device?"
+  choosing: null,         // { paths } or { text: true } waiting for "send to which device?"
   startedAt: Date.now(),
 };
 
@@ -147,6 +147,7 @@ function renderDevices() {
 
   $("no-devices").hidden = mine.length > 0;
   $("drop-hint").hidden = !mine.some((d) => d.online);
+  $("drop-hint").textContent = `Drag files onto a device, or press ${state.info?.os === "macos" ? "⌘V" : "Ctrl+V"} to send what you copied`;
 
   $("nearby-section").hidden = nearby.length === 0;
   $("nearby").replaceChildren(...nearby.map((d) => h("div", { class: "row-card" },
@@ -195,9 +196,7 @@ async function onMenuAction(action) {
       const paths = await invoke("pick", { folders: action === "folders" });
       if (paths.length) startSend(d.id, paths);
     } else if (action === "clipboard") {
-      const id = newId();
-      addPendingRow(id, d, ["Clipboard text"], true);
-      invoke("send_clipboard", { id: d.id, transfer: id }).catch((e) => sendRejected(id, e));
+      sendClipboard(d.id, await invoke("clipboard_contents"));
     } else if (action === "forget") {
       const ok = await ask(`Forget “${d.name}”?`, "It won't be able to send you files until you pair again.", "Forget");
       if (ok) {
@@ -614,25 +613,56 @@ async function refreshInfo() {
 
 async function takePendingPaths() {
   const paths = await invoke("take_pending_paths").catch(() => []);
-  if (paths.length) chooseDevice(paths);
+  if (paths.length) chooseDevice({ paths });
 }
 
-function chooseDevice(paths) {
-  state.choosing = paths;
+/** Sends what's on the clipboard (from `clipboard_contents`): copied files
+ *  or a saved image like any files, text as a message. */
+function sendClipboard(deviceId, c) {
+  if (c.kind === "text") {
+    const d = state.devices.find((x) => x.id === deviceId);
+    if (!d) return;
+    const id = newId();
+    addPendingRow(id, d, ["Clipboard text"], true);
+    invoke("send_clipboard", { id: d.id, transfer: id }).catch((e) => sendRejected(id, e));
+  } else {
+    startSend(deviceId, c.paths);
+  }
+}
+
+/** Cmd/Ctrl+V in the window: send what's on the clipboard, to the only
+ *  device that's online, or ask which one. */
+async function pasteToSend() {
+  let c;
+  try {
+    c = await invoke("clipboard_contents");
+  } catch (e) {
+    return toast(errText(e), "error");
+  }
+  const what = c.kind === "text" ? { text: true } : { paths: c.paths };
+  const online = state.devices.filter((d) => d.paired && d.online && d.compatible !== false);
+  if (online.length === 1) sendClipboard(online[0].id, c);
+  else chooseDevice(what);
+}
+
+function chooseDevice(what) {
+  state.choosing = what;
   renderChooser();
   if (!$("choose-dialog").open) $("choose-dialog").showModal();
 }
 
 /** Re-drawn whenever devices change, so a device coming online appears. */
 function renderChooser() {
-  const paths = state.choosing;
+  const what = state.choosing;
+  const paths = what.paths || [];
   const online = state.devices.filter((d) => d.paired && d.online);
-  $("choose-text").textContent = online.length
-    ? `${paths.length} item${paths.length === 1 ? "" : "s"} selected.`
-    : "Looking for your devices… Make sure the other laptop has Sharere open on the same Wi-Fi.";
+  $("choose-text").textContent = !online.length
+    ? "Looking for your devices… Make sure the other laptop has Sharere open on the same Wi-Fi."
+    : what.text ? "The text you copied."
+    : `${paths.length} item${paths.length === 1 ? "" : "s"} selected.`;
   $("choose-list").replaceChildren(...online.map((d) => h("button", {
     class: "row-card", style: "cursor:pointer;text-align:left",
-    onclick: () => { closeChooser(); startSend(d.id, paths); },
+    onclick: () => { closeChooser(); sendClipboard(d.id, what.text ? { kind: "text" } : { kind: "files", paths }); },
   }, h("span", { class: "art" }, svg(ICON.laptop)), h("div", { class: "grow" }, h("div", { class: "title", text: d.name })))));
 }
 
@@ -750,7 +780,16 @@ function wireUi() {
   document.addEventListener("click", (e) => {
     if (!$("device-menu").hidden && !e.target.closest("#device-menu, .tile")) closeMenu();
   });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeMenu();
+    // Paste to send, unless typing in a field or a dialog is open.
+    const typing = e.target.closest?.("input, textarea, [contenteditable]");
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "v" && !typing
+        && !document.querySelector("dialog[open]")) {
+      e.preventDefault();
+      pasteToSend();
+    }
+  });
 
   $("pair-yes").addEventListener("click", () => {
     const p = state.pair;

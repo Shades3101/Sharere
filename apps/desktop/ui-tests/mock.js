@@ -41,6 +41,8 @@
       case "save_settings": info.settings = { ...args.settings, name_confirmed: true }; return Promise.resolve(null);
       case "list_devices": return Promise.resolve(devices);
       case "pending_offers": case "take_pending_paths": return Promise.resolve([]);
+      case "clipboard_contents": return window.clip ? Promise.resolve(window.clip) : Promise.reject("The clipboard is empty. Copy files, an image or some text first.");
+      case "send_clipboard": return new Promise(() => {});
       case "send_paths": return new Promise((resolve, reject) => window.pendingSends.push({ args, resolve, reject }));
       case "pair": return new Promise((resolve, reject) => { window.pairReply = { resolve, reject }; });
       default: return Promise.resolve(true);

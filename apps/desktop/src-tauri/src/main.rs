@@ -1,6 +1,7 @@
 // No console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clip;
 mod commands;
 mod journal;
 mod logs;
@@ -88,6 +89,7 @@ fn main() {
             commands::send_paths,
             commands::pick,
             commands::send_clipboard,
+            commands::clipboard_contents,
             commands::respond,
             commands::cancel,
             commands::reveal,

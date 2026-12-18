@@ -165,6 +165,15 @@ pub async fn pick(app: AppHandle, folders: bool) -> R<Vec<String>> {
         .collect())
 }
 
+/// What's on the clipboard: copied files, an image (saved as a PNG, its
+/// path returned) or text. Files and images are then sent with
+/// `send_paths`, text with `send_clipboard`.
+#[tauri::command]
+pub async fn clipboard_contents(state: State<'_, AppState>) -> R<crate::clip::Contents> {
+    let dir = state.data_dir.join("clipboard");
+    tokio::task::spawn_blocking(move || crate::clip::read(&dir)).await.map_err(err)?
+}
+
 #[tauri::command]
 pub async fn send_clipboard(app: AppHandle, state: State<'_, AppState>, id: String, transfer: String) -> R<String> {
     let text = app.clipboard().read_text().map_err(|_| "The clipboard has no text to send.".to_string())?;

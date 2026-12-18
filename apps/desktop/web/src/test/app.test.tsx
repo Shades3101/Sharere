@@ -1,0 +1,226 @@
+// The window's checks, against the fake backend in mock.ts. Each test boots
+// a fresh copy of the window (the store is a module singleton).
+
+import { afterEach, expect, test, vi } from "vitest";
+import { installMock, type Scenario } from "./mock";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function boot(scenario: Scenario) {
+  vi.resetModules();
+  document.body.innerHTML = '<div id="root"></div>';
+  const m = installMock(scenario);
+  const rtl = await import("@testing-library/react");
+  const store = await import("@/lib/store");
+  const { default: App } = await import("@/App");
+  current = { dispose: store.dispose, cleanup: rtl.cleanup };
+  rtl.render(<App />, { container: document.getElementById("root")! });
+  store.init();
+  await sleep(300);
+  const act = rtl.act;
+  /** Runs `fn`, then lets React and pending promises settle. */
+  const step = async (fn: () => unknown = () => {}, ms = 60) => {
+    await act(async () => { await fn(); await sleep(ms); });
+  };
+  const row = (id: string) => document.querySelector<HTMLElement>(`[data-transfer-id="${id}"]`);
+  const button = (root: ParentNode | null, text: string) =>
+    [...(root?.querySelectorAll("button") ?? [])].find((b) => b.textContent?.trim() === text) as HTMLButtonElement | undefined;
+  const dialog = (title: string) =>
+    [...document.querySelectorAll<HTMLElement>('[role="dialog"], [role="alertdialog"]')]
+      .find((d) => d.textContent?.includes(title)) ?? null;
+  const toasts = () => [...document.querySelectorAll("[data-sonner-toast]")].map((t) => t.textContent ?? "");
+  return { m, store, rtl, step, row, button, dialog, toasts };
+}
+
+let current: { dispose: () => void; cleanup: () => void } | null = null;
+afterEach(() => {
+  current?.dispose();
+  current?.cleanup();
+  current = null;
+});
+
+test("startup failure offers Try again and Quit, and retries once", async () => {
+  const { m, step, button } = await boot("fatal");
+  const banner = () => document.querySelector('[data-banner="fatal"]');
+  expect(banner()?.textContent).toContain("data folder in use");
+  const again = button(banner(), "Try again")!;
+  expect(button(banner(), "Quit Sharere")).toBeTruthy();
+  await step(() => { again.click(); again.click(); }, 300); // double-click
+  expect(m.count("retry_start")).toBe(1);
+  expect(banner()).toBeNull();
+});
+
+test("a reopened window rebuilds what happened while it was closed", async () => {
+  const { m, store, step, row, button, dialog, toasts } = await boot("reopen");
+  const r1 = store.state.transfers.get("r1"), s1 = store.state.transfers.get("s1");
+  expect(r1?.status).toBe("done");
+  expect(s1).toMatchObject({ status: "failed", done: 40, message: "connection lost" });
+
+  const retry = button(row("s1"), "Try again");
+  expect(retry).toBeTruthy();
+  await step(() => retry!.click());
+  const again = m.pendingSends.at(-1)!;
+  expect(again.args).toMatchObject({ paths: ["/x/report.pdf"], transfer: "s1" });
+
+  expect(dialog("Pair with Other Mac")?.textContent).toContain("654 321");
+  expect(toasts().some((t) => t.includes("old text"))).toBe(false);
+  await step(() => store.loadState());
+  expect(m.count("journal")).toBe(1);
+  expect([...store.state.transfers.keys()].filter((k) => k === "r1")).toHaveLength(1);
+});
+
+test("first launch asks for a name once and saves it trimmed", async () => {
+  const { m, store, rtl, step, dialog, button } = await boot("welcome");
+  const input = () => document.getElementById("name-input") as HTMLInputElement | null;
+  expect(dialog("Welcome to Sharere")).toBeTruthy();
+  expect(input()?.value).toBe("Me");
+  await step(() => rtl.fireEvent.change(input()!, { target: { value: "  Kitchen laptop " } }));
+  await step(() => button(dialog("Welcome to Sharere"), "Continue")!.click(), 200);
+  const saved = m.calls.filter(([c]) => c === "save_settings").map(([, a]) => a.settings.device_name);
+  expect(saved).toEqual(["Kitchen laptop"]);
+  expect(dialog("Welcome to Sharere")).toBeNull();
+  await step(() => store.loadState());
+  expect(dialog("Welcome to Sharere")).toBeNull();
+  expect(m.count("save_settings")).toBe(1);
+});
+
+test("the main window's behaviour", async () => {
+  const { m, store, rtl, step, row, button, dialog, toasts } = await boot("");
+  expect(dialog("Welcome to Sharere")).toBeNull(); // name already confirmed
+
+  // 1. A late failure from an older attempt doesn't mark the retry failed.
+  await step(() => store.startSend("aa11", ["/x/big.bin"]));
+  const id = m.pendingSends[0].args.transfer;
+  await step(() => store.onRestarted()); // network side restarted
+  expect(store.state.transfers.get(id)?.status).toBe("failed");
+  await step(() => store.startSend("aa11", ["/x/big.bin"], id)); // user clicks Try again
+  await step(() => m.pendingSends[0].reject("couldn't reach the device")); // the OLD attempt fails late
+  expect(store.state.transfers.get(id)?.status).toBe("active");
+  await step(() => m.pendingSends[1].reject("real failure"));
+  expect(store.state.transfers.get(id)?.status).toBe("failed");
+
+  // 2. A double-click on Try again doesn't cancel the retry.
+  const actions = () => row(id)!.querySelector('[data-part="actions"]')!;
+  let btn = actions().querySelector("button")!;
+  expect(btn.textContent).toBe("Try again");
+  await step(() => btn.click(), 120); // button swaps to Cancel
+  btn = actions().querySelector("button")!;
+  const cancelsBefore = m.count("cancel");
+  expect(btn.textContent).toBe("Cancel");
+  await step(() => btn.click()); // second half of the double-click
+  expect(m.count("cancel")).toBe(cancelsBefore);
+  await step(() => {}, 700);
+  await step(() => actions().querySelector("button")!.click());
+  expect(m.count("cancel")).toBe(cancelsBefore + 1);
+
+  // 3. A pairing cancelled while connecting, that fails before a code,
+  //    doesn't auto-decline the next request from that device.
+  await step(() => { store.startPairing(store.state.devices.find((d) => d.id === "cc33")!); });
+  await step(() => button(dialog("Pair with Other Mac"), "Cancel")!.click()); // while "Contacting…"
+  await step(() => m.pairReply!.reject("the other device didn't answer"));
+  const declines = () => m.calls.filter(([c, a]) => c === "confirm_pair" && a?.accept === false).length;
+  const declinesBefore = declines();
+  await step(() => m.emit("sharere://event", { type: "pair_code", pair_id: "p2", peer: "cc33", peer_name: "Other Mac", code: "123456" }));
+  expect(declines()).toBe(declinesBefore);
+  expect(dialog("Pair with Other Mac")?.textContent).toContain("123 456");
+  await step(() => store.cancelPair());
+
+  // 4. Received text that couldn't be copied is labelled correctly, and a
+  //    second one doesn't replace the first.
+  const tt = (tid: string) => ({ id: tid, direction: "receive", peer: "aa11", peer_name: "Work PC", files: 0, folders: 0, total_bytes: 0, names: [], has_text: true });
+  await step(() => {
+    for (const t of ["t1", "t2"]) {
+      m.emit("sharere://event", { type: "started", transfer: tt(t) });
+      m.emit("sharere://text", { id: t, from: "Work PC", text: t === "t1" ? "first text" : "second text", copied: false });
+      m.emit("sharere://event", { type: "completed", id: t, saved_to: [] });
+    }
+  }, 120);
+  expect(row("t1")!.querySelector('[data-part="sub"]')!.textContent).toBe("Received");
+  const body = (screenRoot().querySelector('textarea[aria-label="Received text"]') as HTMLTextAreaElement).value;
+  expect(body).toContain("first text");
+  expect(body).toContain("second text");
+  await step(() => store.closeText());
+
+  // 5. A paired device whose Sharere can't receive from this version says
+  //    so, and sending to it is refused before anything starts.
+  const old = document.querySelector('[data-device-id="dd44"]');
+  expect(old?.textContent).toContain("Needs update");
+  const sendsBefore = m.pendingSends.length;
+  let refused = true;
+  await step(() => { refused = store.startSend("dd44", ["/x/a.txt"]) === false; });
+  expect(refused).toBe(true);
+  expect(m.pendingSends.length).toBe(sendsBefore);
+
+  // 6. A slow transfer says why, for each side, and stops saying it once
+  //    it's fast again or finished.
+  const st = { id: "s9", direction: "send", peer: "aa11", peer_name: "Acer", files: 1, folders: 0, total_bytes: 7e9, names: ["big.mkv"], has_text: false };
+  const why = () => row("s9")!.querySelector('[data-part="why"]')?.textContent ?? "";
+  await step(() => {
+    m.emit("sharere://event", { type: "started", transfer: st });
+    m.emit("sharere://event", { type: "progress", id: "s9", done: 1e8, total: 7e9 });
+    m.emit("sharere://event", { type: "slow", id: "s9", here: null, there: { other_traffic: { kb_per_s: 1300 } } });
+  }, 120);
+  expect(why().startsWith("Other apps on Acer are using the network (1.3 MB/s).")).toBe(true);
+  await step(() => m.emit("sharere://event", { type: "slow", id: "s9", here: { congested: { delay_ms: 650 } }, there: { weak_wifi: { link_mbps: 54 } } }), 120);
+  expect(why()).toContain("Acer's Wi-Fi link is slow (54 Mbit/s)");
+  expect(why()).toContain("650 ms");
+  await step(() => m.emit("sharere://event", { type: "slow", id: "s9", here: null, there: null }), 120);
+  expect(why()).toBe("");
+  await step(() => {
+    m.emit("sharere://event", { type: "slow", id: "s9", here: { weak_wifi: { link_mbps: 30 } }, there: null });
+    m.emit("sharere://event", { type: "completed", id: "s9", saved_to: [] });
+  }, 120);
+  expect(why()).toBe("");
+
+  // 7. An available update shows a banner; installing it is asked for once.
+  m.offerUpdate = true;
+  await step(() => store.checkUpdate());
+  const banner = document.querySelector('[data-banner="update"]');
+  expect(banner?.textContent).toContain("9.9.9");
+  const install = button(banner, "Update and restart")!;
+  await step(() => { install.click(); install.click(); });
+  // A transfer from the checks above is still running, so it asks first.
+  const confirm = dialog("Stop running transfers?");
+  expect(confirm).toBeTruthy();
+  expect(m.count("install_update")).toBe(0);
+  await step(() => button(confirm, "Update")!.click());
+  expect(m.count("install_update")).toBe(1);
+  expect(button(document.querySelector('[data-banner="update"]'), "Update and restart")!.disabled).toBe(true);
+
+  // 8. Copy diagnostics (in Settings) puts the report on the clipboard.
+  await step(() => store.openSettings(), 100);
+  await step(() => button(dialog("Settings"), "Copy diagnostics")!.click(), 100);
+  expect(m.copied).toContain("recent log");
+  await step(() => store.closeSettings(), 100);
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+  // 9. Cmd/Ctrl+V sends what was copied.
+  const paste = (target: Element = document.body) =>
+    target.dispatchEvent(new KeyboardEvent("keydown", { key: "v", metaKey: true, bubbles: true }));
+  m.clip = { kind: "image", paths: ["/data/clipboard/Clipboard image x.png"] };
+  let sends = m.pendingSends.length;
+  await step(() => paste(), 150);
+  const img = m.pendingSends.at(-1)!;
+  expect(m.pendingSends.length).toBe(sends + 1); // to the only device that can receive
+  expect(img.args.id).toBe("aa11");
+  expect(img.args.paths[0].endsWith(".png")).toBe(true);
+  m.clip = { kind: "text" };
+  await step(() => paste(), 150);
+  expect(m.count("send_clipboard")).toBe(1); // copied text goes as a message
+  // ⌘V in a text field pastes text, doesn't send.
+  sends = m.pendingSends.length;
+  const field = document.createElement("input");
+  document.body.append(field);
+  const askedBefore = m.count("clipboard_contents");
+  await step(() => paste(field), 150);
+  expect(m.count("clipboard_contents")).toBe(askedBefore);
+  expect(m.pendingSends.length).toBe(sends);
+  field.remove();
+  // An empty clipboard says what to copy.
+  m.clip = null;
+  await step(() => paste(), 300);
+  expect(toasts().some((t) => t.includes("Copy files, an image or some text"))).toBe(true);
+  void rtl;
+});
+
+const screenRoot = () => document.body;

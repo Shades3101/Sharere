@@ -70,6 +70,7 @@ command-line tool); use `--data-dir` to run a separate test identity.
 | `crates/sharere-core` | All the logic, without any UI. It runs one [iroh](https://iroh.computer) QUIC endpoint per device with relays disabled, and finds other devices with mDNS (`_sharere._udp.local`). |
 | `crates/sharere-cli` | The `sharere-cli` command-line tool: `listen`, `pair`, `send`, `devices`, `forget`, `bench`. |
 | `apps/desktop` | The Tauri 2 desktop app. The window is only for display. File data never goes through it. |
+| `apps/desktop/web` | The window: React, TypeScript, Tailwind CSS and [shadcn/ui](https://ui.shadcn.com), built with Vite into `apps/desktop/dist`, which the app embeds. |
 
 - **Identity:** each laptop generates an ed25519 key on first run. Its public
   key is the device ID, and the key authenticates every connection (TLS 1.3).
@@ -119,7 +120,8 @@ What was tested, what was found and fixed, and what is still untested:
 
 ## Building from source
 
-Prerequisites: [Rust](https://rustup.rs) (stable) and the Tauri CLI
+Prerequisites: [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org)
+20.19 or newer, and the Tauri CLI
 (`cargo install tauri-cli --version "^2.13" --locked`). On Linux you also need
 the WebKitGTK development packages:
 
@@ -127,13 +129,19 @@ the WebKitGTK development packages:
 sudo apt-get install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libssl-dev librsvg2-dev
 ```
 
+The app embeds the built window, so build it once before any `cargo` command
+(`cargo tauri build` and `cargo tauri dev` do this themselves):
+
 ```sh
+(cd apps/desktop/web && npm ci && npm test && npm run build)
+
 cargo test --workspace                 # unit + end-to-end tests
 cargo run -p sharere-desktop           # run the desktop app
 cargo run -p sharere-cli -- listen     # or use the command line
 
 cd apps/desktop/src-tauri
 CI=true cargo tauri build              # installers for the current OS
+cargo tauri dev                        # the app with the window live-reloading
 ```
 
 ### Installers

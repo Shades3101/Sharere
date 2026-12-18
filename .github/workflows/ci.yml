@@ -18,6 +18,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      # The window (React) is built first: the app embeds it at compile time.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/desktop/web/package-lock.json
+      - name: Window (install, type-check, test, build)
+        working-directory: apps/desktop/web
+        run: |
+          npm ci
+          npm test
+          npm run build
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -34,6 +46,3 @@ jobs:
       - name: Tests
         # Run every test program even if one fails, so nothing is hidden.
         run: cargo test --workspace --no-fail-fast
-      - name: Window checks (headless Chrome)
-        if: runner.os != 'Windows'
-        run: bash apps/desktop/ui-tests/run.sh

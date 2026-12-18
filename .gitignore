@@ -3,3 +3,8 @@ target/
 
 # Private working notes, never pushed.
 problems-and-fixes.md
+
+# The built window and its packages.
+apps/desktop/dist/
+node_modules/
+*.tsbuildinfo

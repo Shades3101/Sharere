@@ -3,7 +3,10 @@
   "productName": "Sharere",
   "identifier": "app.sharere.desktop",
   "build": {
-    "frontendDist": "../ui"
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:5199",
+    "beforeDevCommand": { "script": "npm run dev", "cwd": "../web" },
+    "beforeBuildCommand": { "script": "npm ci && npm run build", "cwd": "../web" }
   },
   "app": {
     "withGlobalTauri": true,

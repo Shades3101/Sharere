@@ -7,6 +7,16 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-19
+
+### Changed
+- A new look for the window, now built with React, Tailwind CSS and
+  shadcn/ui. Clearer headings (Send to, New devices nearby, Activity), a
+  "Received files" button, and a status on every device (Online, Offline,
+  Needs update) with a line saying what to do. Every transfer shows its
+  state (42%, Sent, Failed, Paused…); failed ones are marked in red and
+  finished ones with a tick. Follows the system's light or dark mode.
+
 ## [0.5.1] - 2026-12-18
 
 ### Fixed

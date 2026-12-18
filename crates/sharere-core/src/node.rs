@@ -457,6 +457,12 @@ impl Node {
         self.inner.shared.pending_offers()
     }
 
+    /// Whether anything is going on that a restart would interrupt: a
+    /// transfer running (or reconnecting) or an offer waiting for an answer.
+    pub fn busy(&self) -> bool {
+        self.inner.shared.running() > 0 || !self.pending_offers().is_empty()
+    }
+
     /// Bytes read again to rebuild checksums when transfers resumed (tests).
     #[doc(hidden)]
     pub fn reread_bytes(&self) -> u64 {

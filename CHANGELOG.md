@@ -7,6 +7,16 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-18
+
+### Fixed
+- Updates now install by themselves. Before, only the window looked for
+  updates (and only offered them), so Sharere running in the tray with
+  the window closed never updated. Now Sharere checks soon after it
+  starts and every hour, downloads a newer version in the background
+  (checked against the update key, as before), and installs it once no
+  transfer is running or waiting for an answer, restarting itself.
+
 ## [0.5.0] - 2026-12-18
 
 ### Added
@@ -176,7 +186,8 @@ First release: sharing between your own laptops on the same network.
 - Bug check before release: 6 review rounds, fuzzing, stress and property
   tests, dependency scan. See [docs/BUGCHECK.md](docs/BUGCHECK.md).
 
-[Unreleased]: https://github.com/Shades3101/Sharere/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Shades3101/Sharere/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/Shades3101/Sharere/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Shades3101/Sharere/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Shades3101/Sharere/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Shades3101/Sharere/compare/v0.3.0...v0.4.0

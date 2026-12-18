@@ -285,6 +285,11 @@ impl Shared {
         self.transfers.lock().unwrap().remove(id);
     }
 
+    /// Transfers running now (either direction, including ones reconnecting).
+    pub fn running(&self) -> usize {
+        self.transfers.lock().unwrap().len()
+    }
+
     /// Cancels a running transfer (either direction) or declines a pending one.
     pub fn cancel(&self, id: &TransferId) -> bool {
         if self.respond(id, false) {

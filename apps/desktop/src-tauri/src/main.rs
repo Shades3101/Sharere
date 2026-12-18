@@ -115,6 +115,7 @@ fn main() {
             }
             let cwd = std::env::current_dir().unwrap_or_default();
             hand_over_paths(&handle, path_args(&args, &cwd));
+            update::keep_up_to_date(handle.clone());
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = start_node(&handle).await {
                     tracing::error!("couldn't start Sharere: {e:#}");

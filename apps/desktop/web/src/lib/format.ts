@@ -64,11 +64,14 @@ function explainSlow(reason: Reason, device: string | null) {
 }
 
 /** Why a running transfer is slow, from both ends; "" when it isn't. */
-export function slowText(t: { status: string; reconnecting?: boolean; peer_name: string; slow?: { here: Reason; there: Reason } | null }) {
+export function slowText(t: { status: string; reconnecting?: boolean; peer_name: string; slow?: { here: Reason; there: Reason } | null; path?: string }) {
   const s = t.slow;
-  if (!s || t.status !== "active" || t.reconnecting) return "";
-  const kind = (r: Reason) => r && Object.keys(r)[0];
+  if (t.status !== "active" || t.reconnecting) return "";
   const lines: string[] = [];
+  // Honest expectations: relays are shared servers far away.
+  if (t.path === "relay") lines.push("Going through a relay server, so this is slower than on the same network (often a few MB/s or less).");
+  if (!s) return lines.join(" ");
+  const kind = (r: Reason) => r && Object.keys(r)[0];
   if (s.there) lines.push(explainSlow(s.there, t.peer_name));
   // The same congestion seen from both ends: say it once.
   if (s.here && kind(s.here) !== kind(s.there)) lines.push(explainSlow(s.here, null));

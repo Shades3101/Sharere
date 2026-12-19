@@ -25,13 +25,20 @@ export interface Device {
   addrs: string[];
   version?: string;
   compatible?: boolean;
+  /** How it was last reached, while online. */
+  path?: Path | null;
 }
+
+/** Same network, directly over the internet, or through a relay server. */
+export type Path = "lan" | "direct" | "relay";
 
 export interface Settings {
   device_name: string;
   download_dir: string;
   ask_before_receiving: boolean;
   visible: boolean;
+  /** Send over the internet (on by default; older versions don't send it). */
+  internet?: boolean;
   name_confirmed?: boolean;
 }
 
@@ -70,6 +77,7 @@ export interface Transfer extends TransferInfo {
   slow?: { here: SlowReason; there: SlowReason } | null;
   copied?: boolean;
   skipped?: number;
+  path?: Path;
 }
 
 export interface Pairing {
@@ -383,6 +391,13 @@ function onSlow({ id, here, there }: { id: string; here: SlowReason; there: Slow
   changed();
 }
 
+function onPath({ id, path }: { id: string; path: Path }) {
+  const t = state.transfers.get(id);
+  if (!t) return;
+  t.path = path;
+  changed();
+}
+
 function onProgress(id: string, done: number, total: number) {
   const t = state.transfers.get(id);
   if (!t) return;
@@ -581,9 +596,10 @@ export function closeSettings() {
 /** Returns true when saved (the dialog can close). */
 export async function saveSettings(settings: Settings, autostart: boolean) {
   const info = state.info!;
-  const restarts = settings.visible !== info.settings.visible;
+  const restarts = settings.visible !== info.settings.visible
+    || (settings.internet ?? true) !== (info.settings.internet ?? true);
   const busy = [...state.transfers.values()].some((t) => t.status === "active");
-  if (restarts && busy && !(await ask("Stop running transfers?", "Changing visibility restarts Sharere's network connection, which stops transfers in progress.", "Continue"))) {
+  if (restarts && busy && !(await ask("Stop running transfers?", "Changing visibility or sending over the internet restarts Sharere's network connection, which stops transfers in progress. Stopped sends can be sent again and continue where they left off.", "Continue"))) {
     return false;
   }
   try {
@@ -766,6 +782,7 @@ function onEvent(ev: any) {
     case "cancelled": dropIncoming(ev.id); finish(ev.id, "cancelled", "Cancelled."); break;
     case "reconnecting": onReconnecting(ev.id); break;
     case "slow": onSlow(ev); break;
+    case "path": onPath(ev); break;
     case "interrupted": {
       const t = state.transfers.get(ev.id);
       if (t) finish(ev.id, "interrupted", `Connection lost. It continues if ${t.peer_name} sends it again.`);

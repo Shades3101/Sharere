@@ -264,3 +264,35 @@ test("files handed over one launch at a time are sent together", async () => {
   await step(() => button(ask, "Work PC")!.click());
   expect(m.pendingSends.at(-1)!.args).toMatchObject({ id: "aa11", paths: ["/x/a.txt", "/x/b.txt"] });
 });
+
+test("sending over the internet: path shown, relay sets expectations, setting warns before restarting", async () => {
+  const { m, step, row, dialog, button } = await boot("");
+  // A device reached through a relay says so.
+  await step(() => m.emit("sharere://devices", [
+    { id: "aa11", name: "Work PC", os: "windows", paired: true, online: true, addrs: [], version: "0.1.0", path: "relay" },
+  ]));
+  expect(document.body.textContent).toContain("Online · via relay");
+
+  // A transfer through a relay is honest about speed, also when not "slow".
+  const st = { id: "r7", direction: "send", peer: "aa11", peer_name: "Work PC", files: 1, folders: 0, total_bytes: 7e9, names: ["big.mkv"], has_text: false };
+  const why = () => row("r7")!.querySelector('[data-part="why"]')?.textContent ?? "";
+  await step(() => {
+    m.emit("sharere://event", { type: "started", transfer: st });
+    m.emit("sharere://event", { type: "progress", id: "r7", done: 1e6, total: 7e9 });
+    m.emit("sharere://event", { type: "path", id: "r7", path: "relay" });
+  }, 120);
+  expect(why()).toContain("relay server");
+  // Hole punching found a direct path: the note goes away.
+  await step(() => m.emit("sharere://event", { type: "path", id: "r7", path: "direct" }), 120);
+  expect(why()).toBe("");
+
+  // Turning it off while a transfer runs asks first.
+  const store = await import("@/lib/store");
+  let saved: Promise<boolean> | undefined;
+  await step(() => { saved = store.saveSettings({ device_name: "Me", download_dir: "/x", ask_before_receiving: false, visible: true, internet: false }, false); });
+  const ask = dialog("Stop running transfers?");
+  expect(ask?.textContent).toContain("sending over the internet");
+  await step(() => button(ask, "Continue")!.click());
+  expect(await saved).toBe(true);
+  expect(m.calls.find(([c]) => c === "save_settings")?.[1].settings.internet).toBe(false);
+});

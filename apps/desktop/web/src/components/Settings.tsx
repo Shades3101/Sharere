@@ -64,6 +64,16 @@ export function SettingsDialog() {
                 onChange={(v) => set({ ask_before_receiving: v })} />
               <Toggle id="set-visible" label="Visible to my devices on this network" checked={form.visible}
                 onChange={(v) => set({ visible: v })} />
+              <div className="grid gap-1">
+                <Toggle id="set-internet" label="Send over the internet" checked={form.internet ?? true}
+                  onChange={(v) => set({ internet: v })} />
+                <p className="text-xs text-muted-foreground">
+                  Reach your paired devices on other networks. When a direct connection isn't possible, files go
+                  through n0's free public relay servers: they can't read your files, but they see this device's ID,
+                  its IP address and when it's online. Pairing still needs the same network. Turn off to stay on
+                  this network only.
+                </p>
+              </div>
               <Toggle id="set-autostart" label="Open Sharere when I log in" checked={autostart} onChange={setAutostart} />
             </div>
 

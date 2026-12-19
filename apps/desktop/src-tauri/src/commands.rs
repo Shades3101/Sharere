@@ -231,9 +231,10 @@ pub async fn diagnostics(app: AppHandle, state: State<'_, AppState>) -> R<String
     let s = state.settings();
     let _ = writeln!(
         out,
-        "Settings: ask before receiving: {}, visible: {}, open at login: {}",
+        "Settings: ask before receiving: {}, visible: {}, internet: {}, open at login: {}",
         s.ask_before_receiving,
         s.visible,
+        s.internet,
         app.autolaunch().is_enabled().unwrap_or(false)
     );
     match state.node().await {
@@ -244,13 +245,14 @@ pub async fn diagnostics(app: AppHandle, state: State<'_, AppState>) -> R<String
             for d in node.devices().borrow().values() {
                 let _ = writeln!(
                     out,
-                    "  {} ({}, Sharere {}) {} {}{} {:?}",
+                    "  {} ({}, Sharere {}) {} {}{} {:?} {:?}",
                     d.name,
                     d.os,
                     if d.version.is_empty() { "?" } else { &d.version },
                     if d.paired { "paired" } else { "not paired" },
                     if d.online { "online" } else { "offline" },
                     if d.compatible { "" } else { " NEEDS UPDATE" },
+                    d.path,
                     d.addrs
                 );
             }

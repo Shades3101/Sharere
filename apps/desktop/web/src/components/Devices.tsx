@@ -81,7 +81,7 @@ function DeviceTile({ device: d, dropTarget, dragging }: { device: Device; dropT
           {outdated ? (
             <StatusBadge tone="warning">Needs update</StatusBadge>
           ) : d.online ? (
-            <StatusBadge tone="success">Online</StatusBadge>
+            <StatusBadge tone="success">{d.path === "relay" ? "Online · via relay" : d.path === "direct" ? "Online · over the internet" : "Online"}</StatusBadge>
           ) : (
             <StatusBadge tone="muted">Offline</StatusBadge>
           )}

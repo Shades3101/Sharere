@@ -128,10 +128,11 @@ async fn start(app: &AppHandle, only_if_stopped: bool) -> anyhow::Result<()> {
 }
 
 /// Applies settings: name, folder and accept mode take effect at once;
-/// visibility needs a restart of the network side.
+/// visibility and "Send over the internet" need a restart of the network
+/// side (the window warns first if transfers are running).
 pub async fn apply_settings(app: &AppHandle, new: &Settings, old: &Settings) -> anyhow::Result<()> {
     let state = app.state::<AppState>();
-    if new.visible != old.visible {
+    if new.visible != old.visible || new.internet != old.internet {
         return start_node(app).await;
     }
     if let Some(node) = state.node.read().await.clone() {

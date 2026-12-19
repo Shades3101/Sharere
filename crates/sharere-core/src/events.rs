@@ -78,6 +78,13 @@ pub enum Event {
         here: Option<SlowReason>,
         there: Option<SlowReason>,
     },
+    /// How the transfer's connection goes: same network, direct over the
+    /// internet, or through a relay (slower). Sent at the start of each
+    /// attempt and when it changes.
+    Path {
+        id: String,
+        path: crate::netpath::PathKind,
+    },
     /// Receiving side: the connection dropped mid-transfer. What arrived is
     /// kept, and the transfer resumes (with a new `Started`) if the sender
     /// reconnects.

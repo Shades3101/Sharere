@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     hello::clean_name,
-    node::{default_device_name, default_download_dir, AcceptMode, NodeConfig},
+    node::{default_device_name, default_download_dir, AcceptMode, Internet, NodeConfig},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +25,11 @@ pub struct Settings {
     /// The user has seen and kept (or changed) the device name. False on a
     /// new install and in settings saved by 0.1.0, which then ask once.
     pub name_confirmed: bool,
+    /// Send over the internet: reach paired devices on other networks
+    /// through n0's public relays, and publish this device's relay under its
+    /// device ID so they can find it. Off: this network only. Settings saved
+    /// before this existed get the default (on).
+    pub internet: bool,
 }
 
 impl Default for Settings {
@@ -35,6 +40,7 @@ impl Default for Settings {
             ask_before_receiving: false,
             visible: true,
             name_confirmed: false,
+            internet: true,
         }
     }
 }
@@ -81,6 +87,7 @@ impl Settings {
         c.download_dir = self.download_dir.clone();
         c.accept_mode = if self.ask_before_receiving { AcceptMode::Ask } else { AcceptMode::Auto };
         c.advertise = self.visible;
+        c.internet = if self.internet { Internet::Public } else { Internet::Off };
         c
     }
 }
@@ -104,6 +111,7 @@ mod tests {
         assert_eq!(s.download_dir, dl);
         assert!(s.ask_before_receiving && !s.visible);
         assert!(!s.name_confirmed);
+        assert!(s.internet, "older settings get the default: on");
 
         let confirmed = Settings { name_confirmed: true, ..s };
         confirmed.save(dir.path()).unwrap();
@@ -121,5 +129,25 @@ mod tests {
         let l = Settings::load(dir.path());
         assert_eq!(l.device_name, "xy");
         assert!(l.visible, "missing fields fall back to defaults");
+    }
+
+    /// The setting maps to the node's mode, survives a save, and an older
+    /// reader (which ignores unknown fields) still loads the file.
+    #[test]
+    fn internet_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let off = Settings { internet: false, ..Default::default() };
+        assert!(!off.to_config(dir.path().into()).internet.is_on());
+        assert!(matches!(Settings::default().to_config(dir.path().into()).internet, Internet::Public));
+        off.save(dir.path()).unwrap();
+        assert!(!Settings::load(dir.path()).internet);
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Older {
+            device_name: String,
+            visible: bool,
+        }
+        let raw = std::fs::read(dir.path().join(FILE)).unwrap();
+        assert!(serde_json::from_slice::<Older>(&raw).is_ok());
     }
 }

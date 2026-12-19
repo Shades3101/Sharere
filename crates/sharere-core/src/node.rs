@@ -14,7 +14,7 @@ use iroh::{
     address_lookup::memory::MemoryLookup,
     endpoint::{presets, BindOpts, Connection, IdleTimeout, PortmapperConfig, QuicTransportConfig, VarInt},
     protocol::{AcceptError, ProtocolHandler, Router},
-    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr,
 };
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
@@ -25,7 +25,10 @@ use tracing::{debug, info, warn};
 use crate::{
     bench,
     events::{Event, TransferInfo},
-    hello, identity, pairing,
+    gate::Gate,
+    hello, identity,
+    netpath::PathKind,
+    pairing,
     proto::{self, close, TransferId, DATA_STREAMS},
     shared::{Live, Shared},
     store::{PairedDevice, Store},
@@ -64,6 +67,9 @@ const MAX_RETRY_GAP: Duration = Duration::from_secs(120);
 const REGREET_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a send waits for a device to show up before connecting anyway.
 const DISCOVERY_WAIT: Duration = Duration::from_secs(4);
+/// Hellos to paired devices that may be on another network (found through
+/// address lookup and maybe a relay) get longer.
+const HELLO_TIMEOUT_INTERNET: Duration = Duration::from_secs(10);
 /// Connection-wide limit on unread incoming data.
 const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 
@@ -101,6 +107,31 @@ pub struct NodeConfig {
     /// How often to check that devices mDNS showed are still announced.
     #[doc(hidden)]
     pub presence_every: Duration,
+    /// Whether paired devices can be reached on other networks.
+    pub internet: Internet,
+}
+
+/// Reaching paired devices on other networks ("Send over the internet").
+#[derive(Debug, Clone, Default)]
+pub enum Internet {
+    /// This network only: no relays, nothing published (Phase 1).
+    #[default]
+    Off,
+    /// n0's free public relays, and this device's relay published (signed,
+    /// under its device ID) to n0's address lookup so paired devices can
+    /// find it. Direct IP addresses are not published.
+    Public,
+    /// Tests: these relays only, no address lookup, the relays'
+    /// certificates not checked. `relay_only` turns off direct connections.
+    #[cfg(feature = "test-relay")]
+    #[doc(hidden)]
+    Test { relays: iroh::RelayMap, relay_only: bool },
+}
+
+impl Internet {
+    pub fn is_on(&self) -> bool {
+        !matches!(self, Internet::Off)
+    }
 }
 
 /// What to do with incoming transfers from paired devices. (Devices that
@@ -132,6 +163,7 @@ impl NodeConfig {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| if cfg!(test) { TEST_MDNS_SERVICE } else { MDNS_SERVICE }.to_string()),
             presence_every: PRESENCE_EVERY,
+            internet: Internet::Off,
         }
     }
 }
@@ -192,6 +224,9 @@ pub struct Device {
     /// False when the device's Sharere can't receive from this one (a
     /// different protocol version): one of them needs an update.
     pub compatible: bool,
+    /// How it was last reached, while online.
+    #[serde(default)]
+    pub path: Option<PathKind>,
 }
 
 pub type DeviceMap = BTreeMap<EndpointId, Device>;
@@ -213,6 +248,8 @@ struct Nearby {
     proven: Vec<SocketAddr>,
     /// Found by direct probe (not mDNS): re-checked every probe cycle.
     probed: bool,
+    /// How its last hello reached it.
+    path: Option<PathKind>,
 }
 
 type NearbyMap = BTreeMap<EndpointId, Nearby>;
@@ -309,14 +346,38 @@ impl Node {
             .keep_alive_interval(Duration::from_secs(4))
             .build();
 
+        let gate = Gate::new(store.clone());
+        #[cfg(feature = "test-relay")]
+        let relay_only = matches!(config.internet, Internet::Test { relay_only: true, .. });
+        #[cfg(not(feature = "test-relay"))]
+        let relay_only = false;
+        // Troubleshooting: `SHARERE_RELAY_ONLY=1` turns off direct
+        // connections, to try the relay path between two copies on one
+        // computer. Only with "Send over the internet" on.
+        let relay_only = relay_only
+            || (matches!(config.internet, Internet::Public)
+                && std::env::var("SHARERE_RELAY_ONLY").is_ok_and(|v| !v.is_empty() && v != "0"));
         let builder = |port: u16| -> Result<iroh::endpoint::Builder> {
             let mut b = Endpoint::builder(presets::Minimal)
                 .secret_key(secret_key.clone())
-                // Phase 1 is LAN-only: no relays, no gateway probing.
-                .relay_mode(RelayMode::Disabled)
-                .portmapper_config(PortmapperConfig::Disabled)
+                .hooks(gate.clone())
                 .user_data_for_address_lookup(info_tag(&config.device_name, &config.announced_protocols))
                 .transport_config(transport.clone());
+            b = match &config.internet {
+                // This network only: no relays, no gateway probing.
+                Internet::Off => b.relay_mode(RelayMode::Disabled).portmapper_config(PortmapperConfig::Disabled),
+                // Relays, and asking the router to forward a port (helps
+                // direct connections across networks).
+                Internet::Public => b.relay_mode(RelayMode::Default),
+                #[cfg(feature = "test-relay")]
+                Internet::Test { relays, .. } => b
+                    .relay_mode(RelayMode::Custom(relays.clone()))
+                    .portmapper_config(PortmapperConfig::Disabled)
+                    .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify()),
+            };
+            if relay_only {
+                return Ok(b.clear_ip_transports());
+            }
             if port != 0 {
                 // IPv6 is optional: some machines have it switched off.
                 b = b
@@ -374,11 +435,15 @@ impl Node {
             .build(endpoint.id())
             .context("starting LAN discovery (mDNS)")?;
         lookup.add(mdns.clone());
+        if matches!(config.internet, Internet::Public) {
+            add_internet_lookup(&endpoint, lookup);
+        }
 
         transfer::cleanup_stale_partials(&config.download_dir, &HashSet::new());
         let my_id = endpoint.id();
         let shared = Shared::new(config);
         let router = Router::builder(endpoint)
+            .incoming_filter(gate.filter())
             .accept(hello::ALPN, hello::HelloHandler::new(shared.clone(), store.clone()))
             .accept(pairing::ALPN, pairing::PairHandler { shared: shared.clone(), store: store.clone(), my_id })
             .accept(
@@ -508,6 +573,17 @@ impl Node {
         self.inner.memory.add_endpoint_info(ip_addr(id, addrs));
     }
 
+    /// Remembers a device's relay (tests; normally address lookup finds it).
+    #[doc(hidden)]
+    pub fn remember_relay(&self, id: EndpointId, relay: RelayUrl) {
+        self.inner.memory.add_endpoint_info(EndpointAddr::from_parts(id, [TransportAddr::Relay(relay)]));
+    }
+
+    /// This device's home relay, once connected to one.
+    pub fn home_relay(&self) -> Option<RelayUrl> {
+        self.endpoint().addr().relay_urls().next().cloned()
+    }
+
     /// Best known address for `id`: current addresses if it answered
     /// recently, otherwise just the ID (iroh then asks the address lookups:
     /// mDNS and saved addresses).
@@ -534,6 +610,13 @@ impl Node {
             bail!("can't pair with yourself");
         }
         self.wait_until_nearby(with).await;
+        let path = self.inner.nearby_tx.borrow().get(&with).and_then(|n| n.path);
+        if matches!(path, Some(PathKind::Direct | PathKind::Relay)) {
+            bail!(
+                "pairing only works on the same network: connect both devices to the same Wi-Fi to pair. \
+                 After that they can send to each other over the internet"
+            );
+        }
         let dev = pairing::pair(self.endpoint(), &self.inner.shared, &self.inner.store, self.addr_for(with)).await?;
         self.after_pairing(&dev);
         Ok(dev)
@@ -774,28 +857,42 @@ impl Node {
                 return false;
             };
             let addr = if addrs.is_empty() { EndpointAddr::from(id) } else { ip_addr(id, &addrs) };
-            tokio::time::timeout(HELLO_TIMEOUT, hello::query(self.endpoint(), addr, &self.device_name())).await
+            // A paired device may be on another network: finding it there
+            // (address lookup, relay) takes longer.
+            let wait = if paired && self.config().internet.is_on() { HELLO_TIMEOUT_INTERNET } else { HELLO_TIMEOUT };
+            tokio::time::timeout(wait, hello::query(self.endpoint(), addr, &self.device_name())).await
         };
         self.inner.hello_inflight.lock().unwrap().remove(&id);
         match res {
-            Ok(Ok((h, used))) => {
-                debug!(%id, name = %h.name, probed, ?used, "device is reachable");
+            Ok(Ok((h, used, path))) => {
+                debug!(%id, name = %h.name, probed, ?path, "device is reachable");
                 self.inner.unanswered.lock().unwrap().remove(&id);
                 self.inner.retry_at.lock().unwrap().remove(&id);
                 // Only the address the authenticated hello actually came from
                 // is saved: announced ones can be spoofed, even next to the
                 // real one.
-                let proven = match used {
-                    Some(u) => vec![u],
-                    None => addrs.clone(),
+                // Through a relay nothing direct was proven: keep what was saved.
+                let proven = match (used, path) {
+                    (Some(u), _) => vec![u],
+                    (None, Some(PathKind::Relay)) => Vec::new(),
+                    (None, _) => addrs.clone(),
                 };
                 if let Err(e) = self.inner.store.seen(&id, Some(&h.name), &proven) {
                     warn!("updating paired device: {e:#}");
                 }
                 self.inner.nearby_tx.send_if_modified(|m| {
                     let can_receive = h.can_receive();
-                    let new =
-                        Nearby { name: h.name, os: h.os, version: h.version, can_receive, addrs, tag, proven, probed };
+                    let new = Nearby {
+                        name: h.name,
+                        os: h.os,
+                        version: h.version,
+                        can_receive,
+                        addrs,
+                        tag,
+                        proven,
+                        probed,
+                        path,
+                    };
                     if m.get(&id) == Some(&new) {
                         false
                     } else {
@@ -914,6 +1011,7 @@ impl Node {
             tag: None,
             proven: Vec::new(),
             probed: false,
+            path: Some(PathKind::Lan),
         };
         self.inner.nearby_tx.send_modify(|m| {
             m.insert(id, n);
@@ -1093,6 +1191,7 @@ impl Node {
                     auto_accept: p.auto_accept,
                     online: n.is_some(),
                     compatible: n.is_none_or(|n| n.can_receive),
+                    path: n.and_then(|n| n.path),
                 },
             );
         }
@@ -1107,6 +1206,7 @@ impl Node {
                 auto_accept: false,
                 online: true,
                 compatible: n.can_receive,
+                path: n.path,
             });
         }
         self.inner.devices_tx.send_if_modified(|cur| {
@@ -1146,6 +1246,40 @@ impl<H: ProtocolHandler> ProtocolHandler for PairedOnly<H> {
             return Err(AcceptError::NotAllowed { meta: Default::default() });
         }
         self.inner.accept(conn).await
+    }
+}
+
+/// Internet address lookup: publishes this device's home relay (signed with
+/// its key, under its device ID) to n0's DNS server, and looks up paired
+/// devices there. Direct IP addresses and the info tag are left out of what
+/// is published; paired devices learn direct addresses from the connection
+/// itself.
+fn add_internet_lookup(endpoint: &Endpoint, lookup: &iroh::address_lookup::AddressLookupServices) {
+    use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
+    let tls = endpoint.tls_config().clone();
+    let mut publisher = PkarrPublisher::n0_dns();
+    let mut resolver = PkarrResolver::n0_dns();
+    if let Ok(dns) = endpoint.dns_resolver() {
+        publisher = publisher.dns_resolver(dns.clone());
+        resolver = resolver.dns_resolver(dns.clone());
+        lookup.add(DnsAddressLookup::n0_dns().dns_resolver(dns.clone()).build());
+    }
+    lookup.add(PublishWithoutTag(publisher.build(endpoint.secret_key().clone(), tls.clone())));
+    lookup.add(resolver.build(tls));
+}
+
+/// Publishes through `0` without the user data (the info tag: a hash of
+/// the device name, version and protocols). mDNS still announces it on the
+/// local network, where it is needed.
+#[derive(Debug)]
+struct PublishWithoutTag<T>(T);
+
+impl<T: iroh::address_lookup::AddressLookup> iroh::address_lookup::AddressLookup for PublishWithoutTag<T> {
+    fn publish(&self, data: &iroh::address_lookup::EndpointData) {
+        let mut data = data.clone();
+        data.set_user_data(None);
+        data.clear_ip_addrs();
+        self.0.publish(&data);
     }
 }
 

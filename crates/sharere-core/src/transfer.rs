@@ -31,6 +31,7 @@ use crate::{
     events::{Direction, Event, TransferInfo},
     hashmemo::{self, SaveOnExit, Stamp},
     hello::clean_name,
+    netpath::PathKind,
     node::AcceptMode,
     proto::{
         close, features, hex, Done, Entry, EntryKind, FileHeader, Offer, Outcome, Reply, SlowReason, TransferId, ALPN,
@@ -583,6 +584,7 @@ async fn send_on(
     let reported = |reason: &str| failed(format!("the other device reported: {}", clean_text(reason)));
     let idhex = hex(&offer.transfer_id);
     let mut hints = Hints::new(shared, &idhex);
+    hints.path(conn);
     let total = entries.iter().map(Entry::size).sum();
     let (forced, every) = slow_settings(shared);
     let mut watcher = slow::Watcher::new(conn, progress.clone(), total, false, forced);
@@ -610,6 +612,7 @@ async fn send_on(
                     Outcome::Ok => return Err(failed("the other device ended the transfer early")),
                 },
                 _ = looks.tick() => {
+                    hints.path(conn);
                     if let Some(h) = watcher.look().await {
                         hints.here(h);
                     }
@@ -676,11 +679,20 @@ struct Hints<'a> {
     id: &'a str,
     here: Option<SlowReason>,
     there: Option<SlowReason>,
+    path: Option<PathKind>,
 }
 
 impl<'a> Hints<'a> {
     fn new(shared: &'a Arc<Shared>, id: &'a str) -> Self {
-        Self { shared, id, here: None, there: None }
+        Self { shared, id, here: None, there: None, path: None }
+    }
+    /// Emits [`Event::Path`] when the way the connection goes changes
+    /// (e.g. from a relay to a direct path after hole punching).
+    fn path(&mut self, conn: &Connection) {
+        if let Some(p) = PathKind::of(conn).filter(|p| Some(*p) != self.path) {
+            self.path = Some(p);
+            self.shared.emit(Event::Path { id: self.id.to_string(), path: p });
+        }
     }
     fn here(&mut self, h: Option<SlowReason>) {
         if h != self.here {
@@ -1178,6 +1190,7 @@ async fn receive_accepted(
     let mut completed = 0usize;
     let mut set = JoinSet::new();
     let mut hints = Hints::new(shared, &idhex);
+    hints.path(conn);
     let (forced, every) = slow_settings(shared);
     let mut watcher = slow::Watcher::new(conn, progress.clone(), total, true, forced);
     let mut looks = looks(every);
@@ -1200,6 +1213,7 @@ async fn receive_accepted(
                 bail!("the sender finished without sending every file");
             }
             _ = looks.tick() => {
+                hints.path(conn);
                 if let Some(h) = watcher.look().await {
                     hints.here(h);
                     if tell_sender {

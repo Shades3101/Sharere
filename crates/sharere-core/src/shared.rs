@@ -135,6 +135,8 @@ pub struct Shared {
     /// Consecutive pairing handshakes abandoned before the reveal, used to
     /// slow down code-guessing attempts.
     pub pairing_aborts: Mutex<u32>,
+    /// Hellos from unpaired devices running now (see `gate::MAX_STRANGERS`).
+    pub strangers: Arc<tokio::sync::Semaphore>,
     /// How far files of interrupted transfers were checked (see `hashmemo`).
     pub memo: crate::hashmemo::HashMemo,
     /// Paired devices that said hello to us, and the address they came
@@ -169,6 +171,7 @@ impl Shared {
             pair_own: Mutex::new(HashSet::new()),
             pairing_busy: tokio::sync::Mutex::new(()),
             pairing_aborts: Mutex::new(0),
+            strangers: Arc::new(tokio::sync::Semaphore::new(crate::gate::MAX_STRANGERS)),
             memo: Default::default(),
             knocks: Mutex::new(HashMap::new()),
             knocked: Notify::new(),

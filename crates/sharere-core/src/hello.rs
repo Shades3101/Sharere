@@ -18,7 +18,7 @@ use iroh::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{shared::Shared, store::Store, wire};
+use crate::{netpath::PathKind, shared::Shared, store::Store, wire};
 
 /// A hello is tiny; anything bigger is refused before it is read.
 const MAX_HELLO: usize = 512;
@@ -113,7 +113,12 @@ pub fn clean_name(s: &str) -> String {
 
 /// Ask `id` who it is. Also returns the address the answer came from, which
 /// may differ from the ones given (iroh tries every address it knows).
-pub async fn query(endpoint: &Endpoint, addr: EndpointAddr, my_name: &str) -> Result<(Hello, Option<SocketAddr>)> {
+/// And how the connection went (same network, direct, relay).
+pub async fn query(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    my_name: &str,
+) -> Result<(Hello, Option<SocketAddr>, Option<PathKind>)> {
     let id = addr.id;
     let conn = wire::connect(endpoint, addr, ALPN).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
@@ -122,11 +127,12 @@ pub async fn query(endpoint: &Endpoint, addr: EndpointAddr, my_name: &str) -> Re
     let reply = wire::read_bytes_max(&mut recv, MAX_HELLO).await?.context("peer closed the stream unexpectedly")?;
     let reply = Hello::decode(&reply)?;
     let used = selected_ip(&conn);
+    let path = PathKind::of(&conn);
     conn.close(0u32.into(), b"bye");
     if conn.remote_id() != id {
         bail!("connected to the wrong device");
     }
-    Ok((reply.sanitized(), used))
+    Ok((reply.sanitized(), used, path))
 }
 
 /// The IP address the connection currently uses on the other side.
@@ -162,6 +168,19 @@ impl ProtocolHandler for HelloHandler {
             conn.close(0u32.into(), b"bye");
             return Ok(());
         }
+        // Strangers (only ever on this network: see `gate`) get a few
+        // slots at once.
+        let _slot = if self.store.is_paired(&conn.remote_id()) {
+            None
+        } else {
+            match self.shared.strangers.clone().try_acquire_owned() {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    conn.close(0u32.into(), b"busy");
+                    return Ok(());
+                }
+            }
+        };
         // Open to anyone, so everything is small and time-limited.
         let mut me = Hello::local(&self.shared.device_name());
         me.protocols = self.shared.config.announced_protocols.clone();

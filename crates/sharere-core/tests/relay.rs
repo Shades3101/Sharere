@@ -1,0 +1,152 @@
+//! Sending over the internet, with a relay server running in this process
+//! (iroh's test relay), so no test touches the real internet.
+
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
+
+use iroh::RelayMap;
+use sharere_core::{AcceptMode, Event, Internet, Node, NodeConfig, PathKind};
+
+const T: Duration = Duration::from_secs(60);
+
+fn config(dir: &std::path::Path, name: &str, internet: Internet) -> NodeConfig {
+    let mut c = NodeConfig::new(dir.join("data"));
+    c.mdns_service = sharere_core::node::TEST_MDNS_SERVICE.into();
+    c.device_name = name.into();
+    c.download_dir = dir.join("dl");
+    c.accept_mode = AcceptMode::Auto;
+    c.internet = internet;
+    c
+}
+
+fn relay_only(relays: &RelayMap) -> Internet {
+    Internet::Test { relays: relays.clone(), relay_only: true }
+}
+
+fn loopback(n: &Node) -> SocketAddr {
+    let port = n.local_addrs().iter().find(|a| a.is_ipv4()).expect("an IPv4 address").port();
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+/// Pairs two nodes over loopback (pairing works on the same network only).
+async fn pair_on_lan(a: &Node, b: &Node) {
+    a.remember_addrs(b.id(), &[loopback(b)]);
+    b.remember_addrs(a.id(), &[loopback(a)]);
+    for n in [a, b] {
+        let mut ev = n.events();
+        let n = n.clone();
+        tokio::spawn(async move {
+            while let Ok(e) = ev.recv().await {
+                if let Event::PairCode { pair_id, .. } = e {
+                    n.confirm_pair_own(&pair_id, true, true);
+                }
+            }
+        });
+    }
+    tokio::time::timeout(T, a.pair(b.id())).await.unwrap().unwrap();
+    assert!(a.is_paired(&b.id()) && b.is_paired(&a.id()));
+}
+
+/// Starts a node and waits until it is connected to its relay.
+async fn online(c: NodeConfig) -> Node {
+    let n = Node::start(c).await.unwrap();
+    tokio::time::timeout(T, n.endpoint().online()).await.expect("connected to the test relay");
+    n
+}
+
+/// Each node learns where the other's relay is (address lookup's job
+/// outside tests).
+fn introduce(a: &Node, b: &Node) {
+    a.remember_relay(b.id(), b.home_relay().unwrap());
+    b.remember_relay(a.id(), a.home_relay().unwrap());
+}
+
+#[tokio::test]
+async fn paired_devices_send_through_a_relay_and_strangers_are_refused() {
+    let (relays, _url, _server) = iroh::test_utils::run_relay_server().await.unwrap();
+    let (da, db, dc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+
+    // Pair on the same network first.
+    let a = Node::start(config(da.path(), "A", Internet::Off)).await.unwrap();
+    let b = Node::start(config(db.path(), "B", Internet::Off)).await.unwrap();
+    pair_on_lan(&a, &b).await;
+    a.shutdown().await;
+    b.shutdown().await;
+    drop((a, b));
+
+    // Now as if on different networks: relay only, no direct path at all.
+    let a = online(config(da.path(), "A", relay_only(&relays))).await;
+    let b = online(config(db.path(), "B", relay_only(&relays))).await;
+    assert!(a.local_addrs().is_empty(), "no direct (IP) transport");
+    introduce(&a, &b);
+
+    let src = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = (0..3 * 1024 * 1024 + 17).map(|i| (i % 251) as u8).collect();
+    std::fs::write(src.path().join("photo.bin"), &data).unwrap();
+    let mut ev = a.events();
+    let paths: Vec<PathBuf> = vec![src.path().join("photo.bin")];
+    tokio::time::timeout(T, a.send_paths(b.id(), &paths)).await.unwrap().unwrap();
+    assert_eq!(std::fs::read(db.path().join("dl").join("A").join("photo.bin")).unwrap(), data);
+    let mut seen = vec![];
+    while let Ok(e) = ev.try_recv() {
+        if let Event::Path { path, .. } = e {
+            seen.push(path);
+        }
+    }
+    assert_eq!(seen, [PathKind::Relay], "the transfer reported going through the relay");
+
+    // Devices show as reachable via relay once a hello goes through.
+    tokio::time::timeout(T, async {
+        loop {
+            if b.devices().borrow().get(&a.id()).is_some_and(|d| d.online && d.path == Some(PathKind::Relay)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("B sees A as online via relay");
+
+    // A stranger on the same relay: refused before anything, no hello and
+    // no pairing.
+    let c = online(config(dc.path(), "Stranger", relay_only(&relays))).await;
+    c.remember_relay(b.id(), b.home_relay().unwrap());
+    let hello = tokio::time::timeout(
+        Duration::from_secs(15),
+        sharere_core::hello::query(c.endpoint(), iroh::EndpointAddr::from(b.id()), "Stranger"),
+    )
+    .await;
+    assert!(!matches!(hello, Ok(Ok(_))), "a stranger's hello over a relay must fail");
+    let paired = tokio::time::timeout(Duration::from_secs(30), c.pair(b.id())).await;
+    assert!(!matches!(paired, Ok(Ok(_))), "pairing over a relay must fail");
+    assert!(!b.is_paired(&c.id()));
+    // And it can't send.
+    let sent = tokio::time::timeout(Duration::from_secs(30), c.send_text(b.id(), "hi".into())).await;
+    assert!(!matches!(sent, Ok(Ok(_))));
+
+    for n in [a, b, c] {
+        n.shutdown().await;
+    }
+}
+
+/// With relays on, two devices on the same network still talk directly.
+#[tokio::test]
+async fn same_network_still_wins_with_relays_on() {
+    let (relays, _url, _server) = iroh::test_utils::run_relay_server().await.unwrap();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let internet = || Internet::Test { relays: relays.clone(), relay_only: false };
+    let a = online(config(da.path(), "A", internet())).await;
+    let b = online(config(db.path(), "B", internet())).await;
+    pair_on_lan(&a, &b).await;
+    introduce(&a, &b);
+    let mut ev = a.events();
+    tokio::time::timeout(T, a.send_text(b.id(), "hello".into())).await.unwrap().unwrap();
+    let mut seen = vec![];
+    while let Ok(e) = ev.try_recv() {
+        if let Event::Path { path, .. } = e {
+            seen.push(path);
+        }
+    }
+    assert_eq!(seen.first(), Some(&PathKind::Lan), "{seen:?}");
+    a.shutdown().await;
+    b.shutdown().await;
+}

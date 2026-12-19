@@ -3,9 +3,11 @@
 
 pub mod bench;
 pub mod events;
+mod gate;
 mod hashmemo;
 pub mod hello;
 pub mod identity;
+pub mod netpath;
 pub mod node;
 pub mod pairing;
 pub mod proto;
@@ -20,8 +22,10 @@ pub mod wire;
 
 pub use events::{Direction, Event, TransferInfo};
 pub use iroh::EndpointId;
+pub use netpath::PathKind;
 pub use node::{
-    default_data_dir, default_device_name, default_download_dir, AcceptMode, Device, DeviceMap, Node, NodeConfig,
+    default_data_dir, default_device_name, default_download_dir, AcceptMode, Device, DeviceMap, Internet, Node,
+    NodeConfig,
 };
 pub use settings::Settings;
 pub use store::PairedDevice;

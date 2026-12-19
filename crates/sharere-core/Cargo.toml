@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Tests: lets nodes use a local test relay (`Internet::Test`). Never in builds
+# people use: it skips the relay's certificate check.
+test-relay = ["iroh/test-utils"]
+
 [dependencies]
 iroh.workspace = true
 iroh-mdns-address-lookup.workspace = true
@@ -34,6 +39,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 libc = "0.2"
 
 [dev-dependencies]
+# Turns on `test-relay` for this crate's own tests.
+sharere-core = { path = ".", features = ["test-relay"] }
 libc = "0.2"
 tempfile = "3"
 proptest = "1.12"

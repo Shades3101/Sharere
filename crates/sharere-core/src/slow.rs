@@ -225,6 +225,9 @@ impl Watcher {
             return Some(Some(f));
         }
         let (remote, rtt) = selected_path(&self.conn);
+        // Over the internet, long round trips are normal: they say nothing
+        // about a busy network here.
+        let rtt = rtt.filter(|_| remote.is_some_and(crate::netpath::is_local));
         let receiving = self.receiving;
         let link = match remote {
             // Asking the system about its interfaces can block for a moment.

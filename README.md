@@ -24,10 +24,15 @@ internet.
    menu also has **Send files to ▸**. Or copy something (files, an image, a
    screenshot or text) and press **⌘V** (**Ctrl+V**) in the Sharere window.
    Or right-click them where they are:
-   - **Windows:** **Send to › Sharere** (on Windows 11 under *Show more
-     options*).
-   - **macOS:** **Open With › Sharere**. Sharere is never made the default
-     app for any file.
+   - **macOS:** **Send with Sharere** at the bottom of the menu (or under
+     *Quick Actions* or *Services*). If it doesn't show up, turn it on in
+     System Settings › Keyboard › Keyboard Shortcuts › Services, or log out
+     and back in. For folders, **Open With › Sharere** works too.
+   - **Windows:** **Send with Sharere**, or **Send to › Sharere** (on
+     Windows 11 both are under *Show more options*).
+   - **Linux:** **Send with Sharere** in Dolphin (KDE) and Nemo
+     (Cinnamon), and under **Scripts** in Files (GNOME). Sharere adds these
+     for you when it starts.
 
    Sharere then asks which device to send them to.
 

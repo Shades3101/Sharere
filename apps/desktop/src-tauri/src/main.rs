@@ -6,6 +6,10 @@ mod commands;
 mod journal;
 mod logs;
 mod lowmem;
+#[cfg(target_os = "macos")]
+mod services;
+#[cfg(target_os = "linux")]
+mod shell_menu;
 mod state;
 mod tray;
 mod update;
@@ -109,6 +113,11 @@ fn main() {
             let handle = app.handle().clone();
             debug_assert!(commands::managed(&handle));
             tray::create(&handle)?;
+            // "Send with Sharere" in the file manager's right-click menu.
+            #[cfg(target_os = "macos")]
+            services::register(&handle);
+            #[cfg(target_os = "linux")]
+            shell_menu::install();
             let args: Vec<String> = std::env::args().collect();
             // Started at login: stay in the tray without creating the window.
             if !args.iter().any(|a| a == HIDDEN_ARG) {

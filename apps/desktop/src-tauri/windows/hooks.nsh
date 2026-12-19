@@ -13,14 +13,30 @@
 ; selected files and folders, and Sharere asks which device to send them
 ; to (a running Sharere takes them over). Installers also run for updates,
 ; so existing installs get the shortcut with their next update.
+;
+; Right-click > Send with Sharere: the same, directly in the menu for files
+; and folders (on Windows 11 under "Show more options"). "Player" keeps it
+; there when more than 15 items are selected; Explorer then starts Sharere
+; once per item, and the running Sharere collects them into one send.
+
+!macro SHARERE_VERB KEY
+  WriteRegStr HKCU "Software\Classes\${KEY}\shell\Sharere" "" "Send with Sharere"
+  WriteRegStr HKCU "Software\Classes\${KEY}\shell\Sharere" "Icon" "$INSTDIR\Sharere.exe"
+  WriteRegStr HKCU "Software\Classes\${KEY}\shell\Sharere" "MultiSelectModel" "Player"
+  WriteRegStr HKCU "Software\Classes\${KEY}\shell\Sharere\command" "" '"$INSTDIR\Sharere.exe" "%1"'
+!macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Sharere"'
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="Sharere" dir=in action=allow program="$INSTDIR\Sharere.exe" enable=yes profile=any'
   CreateShortCut "$SENDTO\Sharere.lnk" "$INSTDIR\Sharere.exe" "" "$INSTDIR\Sharere.exe" 0 SW_SHOWNORMAL "" "Send with Sharere"
+  !insertmacro SHARERE_VERB "*"
+  !insertmacro SHARERE_VERB "Directory"
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Sharere"'
   Delete "$SENDTO\Sharere.lnk"
+  DeleteRegKey HKCU "Software\Classes\*\shell\Sharere"
+  DeleteRegKey HKCU "Software\Classes\Directory\shell\Sharere"
 !macroend

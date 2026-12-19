@@ -250,3 +250,17 @@ test("per-device trust: pairing checkbox, incoming Always accept, device toggle"
   expect(m.calls.at(-1)).toEqual(["set_auto_accept", { id: "aa11", on: false }]);
   expect(store.state.devices.find((d) => d.id === "aa11")?.auto_accept).toBe(false);
 });
+
+test("files handed over one launch at a time are sent together", async () => {
+  const { m, store, step, dialog, button } = await boot("");
+  // Windows starts Sharere once per selected item.
+  for (const p of ["/x/a.txt", "/x/b.txt", "/x/a.txt"]) {
+    m.pendingPaths.push(p);
+    await step(() => m.emit("sharere://send-request", null));
+  }
+  expect(store.state.choosing?.paths).toEqual(["/x/a.txt", "/x/b.txt"]);
+  const ask = dialog("Send to which device?");
+  expect(ask?.textContent).toContain("2 items selected.");
+  await step(() => button(ask, "Work PC")!.click());
+  expect(m.pendingSends.at(-1)!.args).toMatchObject({ id: "aa11", paths: ["/x/a.txt", "/x/b.txt"] });
+});

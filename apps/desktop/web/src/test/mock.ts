@@ -11,6 +11,7 @@ export function installMock(scenario: Scenario) {
     pairReply: null as null | { resolve: (v: unknown) => void; reject: (e: unknown) => void },
     failStartup: scenario === "fatal",
     offerUpdate: false,
+    pendingPaths: [] as string[], // what "Send with Sharere" handed over
     clip: null as any,
     copied: undefined as string | undefined,
     emit: (name: string, payload: any) => (handlers[name] || []).forEach((h) => h({ payload })),
@@ -51,7 +52,8 @@ export function installMock(scenario: Scenario) {
       case "install_update": return new Promise(() => {}); // the real one restarts the app
       case "save_settings": info.settings = { ...args.settings, name_confirmed: true }; return Promise.resolve(null);
       case "list_devices": return Promise.resolve(structuredClone(devices));
-      case "pending_offers": case "take_pending_paths": return Promise.resolve([]);
+      case "pending_offers": return Promise.resolve([]);
+      case "take_pending_paths": return Promise.resolve(m.pendingPaths.splice(0));
       case "clipboard_contents": return m.clip ? Promise.resolve(m.clip) : Promise.reject("The clipboard is empty. Copy files, an image or some text first.");
       case "send_clipboard": return new Promise(() => {});
       case "send_paths": return new Promise((resolve, reject) => m.pendingSends.push({ args, resolve, reject }));

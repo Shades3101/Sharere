@@ -340,7 +340,11 @@ export function closeChooser() {
 
 async function takePendingPaths() {
   const paths = await invoke<string[]>("take_pending_paths").catch(() => [] as string[]);
-  if (paths.length) chooseDevice({ paths });
+  if (!paths.length) return;
+  // Windows starts Sharere once per selected item ("Send with Sharere"):
+  // collect them into the question that's already open.
+  const open = state.choosing?.paths ?? [];
+  chooseDevice({ paths: [...open, ...paths.filter((p) => !open.includes(p))] });
 }
 
 /** Files picked in the tray's "Send files to ▸". */

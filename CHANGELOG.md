@@ -7,7 +7,14 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-19
+
 ### Added
+- Right-click > Send with Sharere on every system. macOS: a Service at
+  the bottom of Finder's menu (Open With only ever listed Sharere for
+  folders, not files). Windows: directly in Explorer's menu for files and
+  folders, next to Send to. Linux: in Dolphin, Nemo and Files (Scripts),
+  added when Sharere starts. Items selected together go in one send.
 - Received files are marked as coming from another computer, like
   downloads. macOS checks a received app or script and asks before it
   first opens; Windows may show SmartScreen for a received `.exe`. Drives

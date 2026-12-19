@@ -70,6 +70,8 @@ fn shell(programs: File, script: &str, env: &[(&str, &Path)]) -> Child {
         .env("HISTFILE", "/dev/null")
         // Keep the test's devices out of real apps on this network.
         .env("SHARERE_MDNS_SERVICE", sharere_core::node::TEST_MDNS_SERVICE)
+        // Tests stay off the real internet.
+        .env("SHARERE_INTERNET", "off")
         .env("BASH_SILENCE_DEPRECATION_WARNING", "1")
         .stdin(Stdio::from(programs.try_clone().unwrap()))
         .stdout(Stdio::from(programs.try_clone().unwrap()))

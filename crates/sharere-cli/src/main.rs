@@ -27,6 +27,11 @@ struct Cli {
     /// Name shown to other devices (default: the name in Settings).
     #[arg(long, global = true)]
     name: Option<String>,
+    /// Send over the internet for this run: `on` reaches paired devices on
+    /// other networks (through n0's public relays), `off` stays on this
+    /// network. Default: the saved setting (see `sharere-cli internet`).
+    #[arg(long, global = true, env = "SHARERE_INTERNET", value_parser = ["on", "off"])]
+    internet: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -76,6 +81,15 @@ enum Cmd {
         /// Device ID, or a unique prefix / device name.
         target: String,
     },
+    /// Show or change "Send over the internet" (saved in settings.json).
+    /// On: paired devices on other networks can be reached, through n0's
+    /// free public relays when a direct connection isn't possible; n0 then
+    /// sees this device's ID, its IP address and when it is online. Off:
+    /// this network only.
+    Internet {
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+    },
     /// List your paired devices and Sharere devices on this network.
     Devices {
         /// Seconds to scan.
@@ -110,6 +124,24 @@ async fn main() -> Result<()> {
     if let Some(name) = cli.name {
         config.device_name = name;
     }
+    if let Cmd::Internet { state } = &cli.cmd {
+        let mut s = Settings::load(&data_dir);
+        if let Some(state) = state {
+            s.internet = state == "on";
+            s.save(&data_dir)?;
+        }
+        println!(
+            "Send over the internet: {}",
+            if s.internet { "on (paired devices on other networks can be reached)" } else { "off (this network only)" }
+        );
+        if state.is_some() {
+            println!("Applies the next time Sharere starts (restart the app or `listen`).");
+        }
+        return Ok(());
+    }
+    if let Some(on) = &cli.internet {
+        config.internet = if on == "on" { sharere_core::Internet::Public } else { sharere_core::Internet::Off };
+    }
 
     if let Cmd::Id = cli.cmd {
         let key = sharere_core::identity::load_or_create(&config.data_dir)?;
@@ -127,7 +159,7 @@ async fn main() -> Result<()> {
     }
     let node = Node::start(config).await?;
     let res = match cli.cmd {
-        Cmd::Id => unreachable!(),
+        Cmd::Id | Cmd::Internet { .. } => unreachable!(),
         Cmd::Listen { .. } => listen(&node).await,
         Cmd::Send { target, paths, text } => send(&node, &target, paths, text).await,
         Cmd::Devices { wait } => devices(&node, wait).await,
@@ -462,6 +494,12 @@ async fn send(node: &Node, target: &str, paths: Vec<PathBuf>, text: Option<Strin
                     let speed = done as f64 / started.elapsed().as_secs_f64().max(0.001);
                     println!("  {} / {}  ({}/s)", size(done), size(total), size(speed as u64));
                 }
+                Ok(Event::Path { id, path }) if id == tid_hex => match path {
+                    sharere_core::PathKind::Relay => println!(
+                        "  Going through a relay server: slower than on the same network (often a few MB/s or less)."
+                    ),
+                    p => println!("  Connected: {}.", p.describe()),
+                },
                 Ok(Event::Reconnecting { id }) if id == tid_hex => {
                     println!("  Connection lost, reconnecting... (Ctrl-C to cancel)");
                 }
@@ -487,7 +525,7 @@ async fn devices(node: &Node, wait: u64) -> Result<()> {
     tokio::time::sleep(Duration::from_secs(wait)).await;
     let map = node.devices().borrow().clone();
     if map.is_empty() {
-        println!("No Sharere devices found on this network.");
+        println!("No Sharere devices found.");
         println!("Make sure the other laptop has Sharere open (or `sharere-cli listen` running) on the same Wi-Fi.");
     }
     for d in map.values() {
@@ -515,7 +553,11 @@ fn device_line(d: &sharere_core::Device) -> String {
             (true, true) => "paired, accepts files without asking",
             (true, false) => "paired, asks before accepting files",
         },
-        if d.online { ", online" } else { ", offline" },
+        match (d.online, d.path) {
+            (true, Some(p)) => format!(", online ({})", p.describe()),
+            (true, None) => ", online".to_string(),
+            (false, _) => ", offline".to_string(),
+        },
         if d.online && !d.compatible {
             format!(", Sharere {} can't receive from this version", d.version)
         } else {

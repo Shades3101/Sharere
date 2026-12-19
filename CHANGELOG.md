@@ -31,7 +31,10 @@ All notable changes to Sharere are recorded here. The format follows
 
 ### Changed
 - **Ask before receiving files** now means "ask for every device, even ones
-  set to accept without asking".
+  set to accept automatically".
+- The update key's password is read from the macOS Keychain when
+  publishing a release. Installer signing is prepared in the release
+  workflow and turns on once the signing secrets are set.
 
 ## [0.6.0] - 2026-12-19
 

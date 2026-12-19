@@ -1579,9 +1579,11 @@ async fn received_files_get_mark_of_the_web() {
     let paths = vec![src.path().join("tool.exe"), src.path().join("Kit")];
     tokio::time::timeout(T, a.node.send_paths(b.node.id(), &paths)).await.unwrap().unwrap();
     for f in ["tool.exe", "Kit/deep/two.txt"] {
-        let mut s = b.dl.join(f).into_os_string();
+        // Received files are in a folder named after the sender.
+        let file = b.dl.join("A").join(f);
+        let mut s = file.clone().into_os_string();
         s.push(":Zone.Identifier");
         assert_eq!(std::fs::read_to_string(s).unwrap(), "[ZoneTransfer]\r\nZoneId=3\r\n", "{f}");
-        assert!(!std::fs::read(b.dl.join(f)).unwrap().is_empty());
+        assert!(!std::fs::read(&file).unwrap().is_empty());
     }
 }

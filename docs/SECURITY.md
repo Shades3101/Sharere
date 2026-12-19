@@ -1,7 +1,7 @@
 # Security
 
 How Sharere keeps your files safe, what it doesn't protect against yet, and
-what must happen before it works over the internet. This is for the owner and
+what sending over the internet exposes. This is for the owner and
 for anyone who changes the code. Line numbers point at the code as of this
 writing; they will drift.
 
@@ -22,6 +22,8 @@ writing; they will drift.
 | Who | What they can do today |
 |---|---|
 | A stranger on the same Wi-Fi | See that a Sharere device is there and its name. Try to pair (you must confirm a code). Can't send files or read traffic. |
+| A stranger on the internet | Nothing, unless they know the device ID: then they can see which relay it uses (from n0's lookup server). Connecting is refused before the handshake when through a relay, and after it when direct. Can't say hello, pair or send. |
+| n0, which runs the public relays and lookup server | See device IDs, IP addresses, when devices are online, and which devices talk to which, and how much. Can't read or change files. |
 | A paired device you don't fully trust | Offer you files; you're asked first unless you set it to accept without asking. Can't write outside its folder in your downloads. |
 | Malware already on a laptop | Everything the user can do: read `secret.key`, read received files, send files. Sharere can't defend against this. |
 | Someone who steals a laptop | Use its key to send to your other devices until you forget it on them. Disk encryption (FileVault, BitLocker) is the real defense. |
@@ -103,8 +105,10 @@ the macOS Keychain, and a password file is only a fallback with a warning
 (`crates/sharere-core/src/settings.rs:83`), answers hellos only from paired
 devices (`hello.rs:161`), and refuses pairing (`pairing.rs:243-246`).
 
-**LAN only.** Relays are turned off (`node.rs:315-316`). Today Sharere only
-talks to devices on the same network.
+**Sending over the internet** ("Send over the internet", on by default;
+`settings.json` `internet`, `crates/sharere-core/src/settings.rs`). Off: relays
+are turned off and nothing is published, as in Phase 1
+(`Internet::Off`, `node.rs:362`). On: see *Phase 2* below.
 
 **Received files are marked as downloaded.** Every received file, inside
 folders too and in each device's own folder, gets the mark browsers give
@@ -170,74 +174,94 @@ other devices.
 
 ## Phase 2: sending over the internet
 
-Phase 2 is planned, not built. Sharere uses iroh 1.6.0 (see `Cargo.lock`).
-Notes from iroh's docs; things marked *unverified* need checking against
-the iroh 1.6 code before relying on them.
+In place since the release after 0.6.0. Sharere uses iroh 1.6.0 (see
+`Cargo.lock`). Claims below were checked against the iroh 1.6.0 source;
+file names point there (`iroh-1.6.0/src/...`).
 
-**Relays.** When two devices can't connect directly, traffic goes through a
-relay. Relays "cannot read any of the traffic they handle; it's encrypted
-end-to-end" ([iroh relays](https://docs.iroh.computer/concepts/relays)).
-A relay still sees which device IDs talk, when, how much, and from which IP
-addresses (*unverified*; the docs don't say, but a relay has to route by ID
-and sees connecting IPs).
+**What's public.** With the setting on, each device publishes one signed
+record to n0's DNS server (pkarr), keyed by its device ID: its home relay
+URL. Nothing else: no IP addresses (iroh's publisher only publishes relay
+URLs by default, `address_lookup/pkarr.rs:166-171`, `:215-224`, and Sharere
+also clears IPs itself), and not the info tag that mDNS carries
+(`add_internet_lookup` and `PublishWithoutTag` in `node.rs`). Anyone who knows a device ID can
+look up its relay, over and over, and so roughly where (which region's relay)
+the device is and when it's online. The device ID never changes. Turn the
+setting off to publish nothing.
 
-**Public vs self-hosted relays.** n0's public relays are free, rate-limited,
-have no uptime promise, and are described as "suitable for development and
-testing". A relay can be self-hosted with the open-source relay binary
-([iroh relays](https://docs.iroh.computer/concepts/relays)). Self-hosting
-keeps the metadata above off a third party's servers, at the cost of running
-a server.
+**What relays see.** Relays forward encrypted QUIC packets; they can't read
+or change them (TLS 1.3 between the devices). A relay sees both devices' IDs
+(it routes by ID, and the connecting device proves its key to the relay;
+`endpoint/connection.rs:62-71`: an incoming relay connection names the
+remote ID), their IP addresses, when they connect, and how much they send.
+Sharere uses n0's free public relays. n0 says they are rate-limited, with no
+uptime promise, and "suitable for development and testing"
+([iroh relays](https://docs.iroh.computer/concepts/relays)).
 
-**Direct connections expose IPs.** Devices swap network details through the
-relay to try a direct path ([iroh relays](https://docs.iroh.computer/concepts/relays)).
-So a peer learns your public IP address, and roughly where you are. Only
-paired devices should get this far (*unverified* whether iroh shares
-addresses before the app decides to accept; check).
+**What a peer learns.** Once a connection is up, iroh tells the other side
+this device's direct addresses to try a direct path, *before* the app sees
+the connection: "NAT traversal starts before this hook runs, so a remote that
+a hook rejects may already have received this endpoint's direct addresses"
+(`endpoint/hooks.rs:93-95`). So a stranger must be refused *before* the
+handshake. Through a relay that is possible, because the relay names the
+connecting device: Sharere refuses every unpaired device there
+(`gate.rs:88-117`, installed at `node.rs:440`). A stranger who already knows
+the device's public IP and port can start a direct handshake; it then learns
+nothing new (it already had the address) and is refused after it.
 
-**Finding devices.** By default iroh publishes a signed record to n0's DNS
-server (pkarr), keyed by device ID, holding at least the home relay URL;
-direct IP addresses can be included. An opt-in option uses the BitTorrent
-Mainline DHT ([iroh address lookup](https://docs.iroh.computer/concepts/discovery)).
-Someone must know a device ID to look it up, but the ID never changes, so
-anyone who has it can watch which relay (and maybe which IP) the laptop uses
-over time. Options: publish only the relay URL, use a self-hosted DNS
-server, or skip public lookup and share addresses only between paired
-devices.
+**Who may connect** (`crates/sharere-core/src/gate.rs`):
 
-**Strangers on the internet.** Today only nearby devices can try to connect.
-Online, anyone can. Hello and pairing must not be open to the whole
-internet:
+- Through a relay: paired devices only, refused before the handshake.
+- From an internet address: must first prove the address (a QUIC retry),
+  and is rate-limited: 20 attempts per address and 200 in total every 10
+  seconds (`gate.rs:35-39`). Over the limit, packets are ignored.
+- From this network (private, link-local or loopback addresses, or an
+  address inside one of this computer's own networks, `is_local` in `netpath.rs`):
+  as before.
+- After the handshake: a device that isn't paired may only use hello and
+  pairing, and only over this network (`gate.rs:119-121`, `:158-167`).
+  Everything else is closed with "not paired". `PairedOnly` still checks
+  the file and speed-test protocols too (`node.rs`, `PairedOnly`).
+- At most 16 hellos from unpaired devices run at once (`hello.rs`,
+  `gate.rs:42`).
 
-- Pairing prompt spam: anyone could pop up pairing requests. Only accept
-  pairing for a short window the user opens, or with a code or ticket the
-  user shares first.
-- Pairing lock-out: the slow-down and the one-at-a-time lock are already
-  global. That stops guessing, but a stranger could drop attempts over and
-  over, keep the wait at 30 seconds and hold the lock, so your own devices
-  can't pair. Add per-IP and per-ID limits too, or only allow pairing in a
-  window the user opens.
-- Connection limits: today nothing caps how many incoming hello
-  connections run at once. Cap unpaired connections in total and per IP, and
-  drop them fast. Check what iroh 1.6 offers for refusing connections
-  before the handshake (*unverified*).
+**Pairing stays on the same network.** Strangers on the internet can't
+reach pairing at all (above), so they can't spam pairing prompts, keep the
+global pairing wait high, or hold the pairing lock. `Node::pair` also
+refuses up front when the other device was last reached over the internet
+(`node.rs:607-614`). A stranger on the same Wi-Fi can still do what the
+table at the top says.
 
-### Before Phase 2 ships
+**Tests.** `crates/sharere-core/tests/relay.rs` runs iroh's test relay in
+the test process (no internet): two paired devices with direct connections
+turned off send a file through it and report the relay path; a stranger on
+the same relay can't say hello, pair or send. A second test checks that two
+devices on the same network still connect directly with relays on. Unit
+tests in `gate.rs` and `netpath.rs` cover the limits and the address rules.
 
-- [ ] Hello and pairing closed to the internet by default; pairing only in a
-      window the user opens, or via a shared ticket.
-- [ ] A cap on incoming unpaired connections, in total and per IP.
-- [ ] Per-IP and per-ID pairing limits, so a stranger can't keep the global
-      pairing wait high or hold the pairing lock.
-- [ ] Decide what's published (relay URL only? IPs?) and where (n0 DNS,
-      self-hosted, or nowhere). Write it down in this file.
-- [ ] Decide on relays: self-hosted or a paid plan, not the public test
-      relays.
-- [ ] Check what a relay and an unpaired peer learn, against the iroh 1.6
-      code. Remove the *unverified* marks above.
+### Checklist
+
+- [x] Hello and pairing closed to the internet by default. Done as "only on
+      this network" (`gate.rs:119-121`), not as a pairing window or ticket.
+- [x] A cap on incoming unpaired connections, in total and per IP: rate limits
+      per IP and in total before the handshake (`gate.rs:35-84`), relay
+      strangers refused outright, at most 16 unpaired hellos at once.
+- [ ] Per-IP and per-ID pairing limits. Not needed for the internet now
+      (pairing is same-network only, so internet strangers can't reach it),
+      but a stranger on the same Wi-Fi can still keep the global pairing wait
+      high, as before.
+- [x] Decide what's published and where: the relay URL only, on n0's DNS
+      server (above). Owner's decision: free, no own server for now.
+- [ ] Decide on relays: self-hosted or a paid plan. For now the owner chose
+      n0's free public relays (no money). They are "for development and
+      testing"; revisit if they get slow or unreliable.
+- [x] Check what a relay and an unpaired peer learn, against the iroh 1.6
+      code (above).
 - [x] Per-device "ask first" and download marking shipped.
 - [ ] A way to tell paired devices that a key is retired (for stolen
-      laptops), or at least clear instructions.
-- [ ] Tests that strangers are refused over a relay, not just on loopback.
+      laptops), or at least clear instructions. Still: forget the device on
+      each of your other laptops.
+- [x] Tests that strangers are refused over a relay, not just on loopback
+      (`tests/relay.rs`).
 
 ## Reporting a security problem
 

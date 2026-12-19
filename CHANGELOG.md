@@ -7,6 +7,31 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Send over the internet. Paired devices can now reach each other on
+  different networks. Sharere tries a direct connection first (hole
+  punching) and falls back to n0's free public relay servers. Devices on
+  the same network still talk directly, at full speed, and work without
+  internet. A new setting, **Send over the internet**, is on by default;
+  turn it off to stay on your network only. `settings.json` has a new
+  `internet` field; settings saved by older versions get the default (on),
+  and older versions ignore the field. CLI: `sharere-cli internet on|off`
+  saves it, and `--internet on|off` (or `SHARERE_INTERNET`) sets it for one
+  run.
+- Devices show how they are reached: same network, directly over the
+  internet, or via relay. Transfers say when they go through a relay, and
+  that this is slower. `sharere-cli devices` and `send` show it too.
+- Protection against strangers on the internet. A connection through a
+  relay from a device that isn't paired is refused before the handshake.
+  Connections from internet addresses must prove their address and are
+  rate-limited (20 per address and 200 in total every 10 seconds). A device
+  that isn't paired can only say hello or pair, and only on the same
+  network. At most 16 hellos from unpaired devices run at once.
+- Pairing only works on the same network. Trying it with a device reached
+  over the internet says so.
+- Over the internet, long round trips no longer count as "the network is
+  slow to respond".
+
 ## [0.7.0] - 2026-12-19
 
 ### Added

@@ -2,12 +2,10 @@
 
 AirDrop-style file sharing between your own laptops: Windows, macOS and Linux.
 Open Sharere on two laptops on the same Wi-Fi, pair them once, then drag files
-onto the other laptop to send them. Transfers go directly between the laptops
-at full network speed and are end-to-end encrypted. Nothing passes through the
-internet.
-
-> **Phase 1: same network only.** Sending between laptops in different places
-> (over the internet) is planned for Phase 2.
+onto the other laptop to send them. On the same network, transfers go
+directly between the laptops at full network speed. Paired laptops can also
+send to each other from different places, over the internet. Everything is
+end-to-end encrypted.
 
 ## Using it
 
@@ -49,7 +47,34 @@ Received text is copied straight to your clipboard.
 - **Visible to my devices on this network**: turn this off on public Wi-Fi.
   While it is off, Sharere stays silent towards unknown devices and refuses
   pairing requests; your already-paired devices still work.
+- **Send over the internet**: on by default. Your paired laptops can reach
+  each other on different networks (home and office, say). See below.
 - **Open Sharere when I log in**.
+
+Changing *Visible* or *Send over the internet* restarts Sharere's network
+side. If a transfer is running, Sharere asks first. A stopped send can be
+sent again and continues where it left off.
+
+### Sending over the internet
+
+- Pair on the same Wi-Fi first. Pairing never works over the internet.
+- After that, a paired laptop on another network shows as online. The
+  device shows how it is reached: *Online* (same network), *Online · over
+  the internet* (a direct connection), or *Online · via relay*.
+- Sharere tries a direct connection first. When the networks don't allow
+  one, the files go through a relay server run by n0 (the makers of iroh).
+  It is free and public. Relayed transfers are much slower than on the same
+  network: often a few MB/s or less. Sharere says so while it sends.
+- The relay can't read your files: they are encrypted end to end. It does
+  see your device ID, your IP address, when you are online, and how much
+  data goes to which device. Sharere also publishes which relay your device
+  uses, signed and listed under its device ID, on n0's lookup server, so
+  your other laptops can find it. Your IP addresses are not published there.
+- Only paired devices get through. Other devices are refused before they
+  can say anything, and they never get a direct connection.
+- Turn it off to stay on your network only: nothing is published and no
+  relay is used. `sharere-cli internet off` does the same; `--internet off`
+  does it for one run.
 
 Each paired device has **Accept files without asking** in its menu (click
 the device). A new pairing starts with it off, unless you ticked *This is my
@@ -82,8 +107,8 @@ command-line tool); use `--data-dir` to run a separate test identity.
 
 | Piece | What it does |
 |---|---|
-| `crates/sharere-core` | All the logic, without any UI. It runs one [iroh](https://iroh.computer) QUIC endpoint per device with relays disabled, and finds other devices with mDNS (`_sharere._udp.local`). |
-| `crates/sharere-cli` | The `sharere-cli` command-line tool: `listen`, `pair`, `send`, `devices`, `trust`, `untrust`, `forget`, `bench`. |
+| `crates/sharere-core` | All the logic, without any UI. It runs one [iroh](https://iroh.computer) QUIC endpoint per device and finds other devices with mDNS (`_sharere._udp.local`). With *Send over the internet* on, it also uses n0's public relays and n0's address lookup. |
+| `crates/sharere-cli` | The `sharere-cli` command-line tool: `listen`, `pair`, `send`, `devices`, `trust`, `untrust`, `forget`, `internet`, `bench`. |
 | `apps/desktop` | The Tauri 2 desktop app. The window is only for display. File data never goes through it. |
 | `apps/desktop/web` | The window: React, TypeScript, Tailwind CSS and [shadcn/ui](https://ui.shadcn.com), built with Vite into `apps/desktop/dist`, which the app embeds. |
 

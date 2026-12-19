@@ -242,7 +242,7 @@ async fn per_device_choice_to_ask() {
     while let Ok(e) = ev.try_recv() {
         assert!(!matches!(e, Event::Incoming { .. }), "no question this time");
     }
-    assert!(b.dl.join("x (1).txt").exists());
+    assert!(b.dl.join("A").join("x (1).txt").exists());
 }
 
 /// Simulate an interrupted transfer: the receiver already has the first
@@ -1554,7 +1554,7 @@ async fn received_files_are_quarantined() {
     for f in ["tool.sh", "Kit/one.txt", "Kit/deep/two.txt"] {
         let out = std::process::Command::new("xattr")
             .args(["-p", "com.apple.quarantine"])
-            .arg(b.dl.join(f))
+            .arg(b.dl.join("A").join(f))
             .output()
             .unwrap();
         assert!(out.status.success(), "{f} has no quarantine mark");

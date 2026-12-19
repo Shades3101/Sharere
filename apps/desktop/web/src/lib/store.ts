@@ -19,6 +19,8 @@ export interface Device {
   name: string;
   os: Os;
   paired: boolean;
+  /** Paired, and its files are accepted without asking. */
+  auto_accept?: boolean;
   online: boolean;
   addrs: string[];
   version?: string;
@@ -78,6 +80,8 @@ export interface Pairing {
   code?: string;
   error?: string;
   incoming?: boolean;
+  /** "This is my own device": accept its files without asking. */
+  own?: boolean;
 }
 
 export type Choosing = { paths: string[]; text?: undefined } | { text: true; paths?: undefined };
@@ -201,6 +205,27 @@ export async function forget(d: Device) {
       showInfo(`Forgot ${d.name}`);
     }
   } catch (e) { showError(errText(e)); }
+}
+
+/** Whether files from a paired device are accepted without asking. */
+export async function setAutoAccept(id: string, on: boolean, name?: string) {
+  const d = state.devices.find((x) => x.id === id);
+  const who = name ?? d?.name ?? "this device";
+  const flip = (v: boolean) => {
+    state.devices = state.devices.map((x) => (x.id === id ? { ...x, auto_accept: v } : x));
+    changed();
+  };
+  flip(on);
+  try {
+    await invoke("set_auto_accept", { id, on });
+    showInfo(!on ? `Sharere will ask before accepting files from ${who}.`
+      : state.info?.settings.ask_before_receiving
+        ? `Saved. Sharere still asks for files from ${who}, because “Ask before receiving” is on.`
+        : `Files from ${who} will be accepted without asking.`);
+  } catch (e) {
+    flip(!on);
+    showError(errText(e));
+  }
 }
 
 // ───────────────────────── sending ─────────────────────────
@@ -442,10 +467,16 @@ function onPairFinished(ev: { pair_id: string; success: boolean; error?: string 
   changed();
 }
 
+export function setPairOwn(own: boolean) {
+  if (!state.pair) return;
+  state.pair = { ...state.pair, own };
+  changed();
+}
+
 export function confirmPair() {
   const p = state.pair;
   if (!p || !p.pairId) return;
-  invoke("confirm_pair", { pair: p.pairId, accept: true });
+  invoke("confirm_pair", { pair: p.pairId, accept: true, own: !!p.own });
   state.pair = { ...p, phase: "waiting" };
   changed();
 }
@@ -469,9 +500,14 @@ function queueIncoming(t: TransferInfo) {
   changed();
 }
 
-export function answerIncoming(accept: boolean) {
+/** `always`: also accept this device's future files without asking. */
+export function answerIncoming(accept: boolean, always = false) {
   const t = state.incoming.shift();
-  if (t) invoke("respond", { id: t.id, accept }).catch(() => {});
+  if (t) {
+    // Saved first, so the next offer from this device doesn't ask.
+    const saved = accept && always ? setAutoAccept(t.peer, true, t.peer_name) : Promise.resolve();
+    saved.then(() => invoke("respond", { id: t.id, accept })).catch(() => {});
+  }
   changed();
 }
 

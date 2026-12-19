@@ -224,3 +224,29 @@ test("the main window's behaviour", async () => {
 });
 
 const screenRoot = () => document.body;
+
+test("per-device trust: pairing checkbox, incoming Always accept, device toggle", async () => {
+  const { m, store, rtl, step, button, dialog } = await boot("");
+
+  // Pairing: the "own device" box starts unchecked and is sent with the answer.
+  await step(() => m.emit("sharere://event", { type: "pair_code", pair_id: "p1", peer: "cc33", peer_name: "Other Mac", code: "123456" }));
+  const own = () => dialog("Pair with Other Mac")?.querySelector<HTMLInputElement>('[data-testid="pair-own"]');
+  expect(own()?.checked).toBe(false);
+  await step(() => rtl.fireEvent.click(own()!));
+  expect(own()?.checked).toBe(true);
+  await step(() => button(dialog("Pair with Other Mac"), "Codes match")!.click());
+  expect(m.calls.find(([c]) => c === "confirm_pair")?.[1]).toEqual({ pair: "p1", accept: true, own: true });
+  await step(() => store.cancelPair());
+
+  // Incoming: "Always accept" saves first, then accepts.
+  await step(() => m.emit("sharere://event", { type: "incoming", transfer: { id: "i1", direction: "receive", peer: "aa11", peer_name: "Work PC", files: 1, folders: 0, total_bytes: 5, names: ["a.txt"], has_text: false } }));
+  await step(() => button(dialog("Incoming files"), "Always accept from Work PC")!.click(), 120);
+  const order = m.calls.filter(([c]) => c === "set_auto_accept" || c === "respond");
+  expect(order).toEqual([["set_auto_accept", { id: "aa11", on: true }], ["respond", { id: "i1", accept: true }]]);
+  expect(store.state.devices.find((d) => d.id === "aa11")?.auto_accept).toBe(true);
+
+  // Device menu toggle turns it back off.
+  await step(() => store.setAutoAccept("aa11", false));
+  expect(m.calls.at(-1)).toEqual(["set_auto_accept", { id: "aa11", on: false }]);
+  expect(store.state.devices.find((d) => d.id === "aa11")?.auto_accept).toBe(false);
+});

@@ -60,7 +60,7 @@ export function SettingsDialog() {
             </div>
 
             <div className="grid gap-3.5">
-              <Toggle id="set-ask" label="Ask before receiving files" checked={form.ask_before_receiving}
+              <Toggle id="set-ask" label="Ask before receiving files from every device, even ones set to accept automatically" checked={form.ask_before_receiving}
                 onChange={(v) => set({ ask_before_receiving: v })} />
               <Toggle id="set-visible" label="Visible to my devices on this network" checked={form.visible}
                 onChange={(v) => set({ visible: v })} />

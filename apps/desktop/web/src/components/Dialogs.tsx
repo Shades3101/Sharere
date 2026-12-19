@@ -14,7 +14,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { describe, size } from "@/lib/format";
 import {
   answerIncoming, cancelPair, chooseTarget, closeChooser, closeText, confirmPair, copyText,
-  saveName, useStore,
+  saveName, setPairOwn, useStore,
 } from "@/lib/store";
 
 export function PairDialog() {
@@ -39,6 +39,18 @@ export function PairDialog() {
           <div className="selectable rounded-xl bg-muted py-5 text-center font-mono text-4xl font-semibold tracking-[0.12em]">
             {`${p.code.slice(0, 3)} ${p.code.slice(3)}`}
           </div>
+        )}
+        {p?.phase === "confirm" && (
+          <label className="flex items-start gap-2.5 text-sm">
+            <input
+              type="checkbox"
+              data-testid="pair-own"
+              className="mt-0.5 size-4 accent-primary"
+              checked={!!p.own}
+              onChange={(e) => setPairOwn(e.target.checked)}
+            />
+            This is my own device: accept its files without asking
+          </label>
         )}
         <DialogFooter>
           <Button variant="outline" onClick={cancelPair}>
@@ -65,6 +77,7 @@ export function IncomingDialog() {
         </DialogHeader>
         <DialogFooter>
           <Button variant="outline" onClick={() => answerIncoming(false)}>Decline</Button>
+          <Button variant="outline" onClick={() => answerIncoming(true, true)}>Always accept from {t?.peer_name}</Button>
           <Button onClick={() => answerIncoming(true)}>Accept</Button>
         </DialogFooter>
       </DialogContent>

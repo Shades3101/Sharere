@@ -2,13 +2,13 @@ import { ClipboardIcon, FileIcon, FolderIcon, LaptopIcon, Trash2Icon } from "luc
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
+  DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
   DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 import { osName } from "@/lib/format";
 import {
-  forget, myDevices, nearbyDevices, needsUpdate, sendCopiedTo, sendFilesTo, showHelp,
+  forget, myDevices, nearbyDevices, needsUpdate, sendCopiedTo, sendFilesTo, setAutoAccept, showHelp,
   startPairing, useStore, type Device,
 } from "@/lib/store";
 import { Section } from "./Section";
@@ -110,6 +110,12 @@ function DeviceTile({ device: d, dropTarget, dragging }: { device: Device; dropT
           <ClipboardIcon /> Send what I copied
         </DropdownMenuItem>
         <DropdownMenuSeparator />
+        <DropdownMenuCheckboxItem
+          checked={!!d.auto_accept}
+          onCheckedChange={(on) => setAutoAccept(d.id, on === true)}
+        >
+          Accept files without asking
+        </DropdownMenuCheckboxItem>
         <DropdownMenuItem variant="destructive" onSelect={() => forget(d)}>
           <Trash2Icon /> Forget this device
         </DropdownMenuItem>

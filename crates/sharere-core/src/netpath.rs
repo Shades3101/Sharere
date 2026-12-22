@@ -11,7 +11,8 @@ use iroh::{endpoint::Connection, TransportAddr};
 use serde::{Deserialize, Serialize};
 
 /// How a device is reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Ordered from most to least local ([`PathKind::judge`] relies on it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PathKind {
     /// On the same network (a private, link-local or loopback address, or
@@ -24,10 +25,26 @@ pub enum PathKind {
 }
 
 impl PathKind {
-    /// What the path a connection uses right now is. `None` before one is
-    /// chosen.
+    /// What the path a connection uses right now is. `None` without any
+    /// open path.
     pub fn of(conn: &Connection) -> Option<PathKind> {
-        conn.paths().iter().find(|p| p.is_selected()).map(|p| Self::of_addr(p.remote_addr()))
+        Self::judge(conn.paths().iter().map(|p| (p.is_selected(), Self::of_addr(p.remote_addr()))))
+    }
+
+    /// The selected path's kind. A connection that has only just opened may
+    /// not have one selected yet (common when a device has several
+    /// addresses): then the least local of its open paths counts, so a
+    /// same-network device isn't mistaken for a stranger from the internet,
+    /// and never the other way round.
+    fn judge(paths: impl Iterator<Item = (bool, PathKind)>) -> Option<PathKind> {
+        let mut least_local = None;
+        for (selected, kind) in paths {
+            if selected {
+                return Some(kind);
+            }
+            least_local = least_local.max(Some(kind));
+        }
+        least_local
     }
 
     pub fn of_addr(addr: &TransportAddr) -> PathKind {
@@ -130,6 +147,19 @@ fn own_networks() -> Vec<Net> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: a same-network device was refused pairing when no path
+    /// was selected yet at the end of the handshake.
+    #[test]
+    fn without_a_selected_path_the_least_local_one_counts() {
+        use PathKind::*;
+        let judge = |p: &[(bool, PathKind)]| PathKind::judge(p.iter().copied());
+        assert_eq!(judge(&[]), None);
+        assert_eq!(judge(&[(false, Lan)]), Some(Lan));
+        assert_eq!(judge(&[(false, Lan), (false, Direct)]), Some(Direct));
+        assert_eq!(judge(&[(false, Relay), (false, Lan)]), Some(Relay));
+        assert_eq!(judge(&[(false, Relay), (true, Lan)]), Some(Lan), "the selected path decides");
+    }
 
     #[test]
     fn local_and_internet_addresses() {

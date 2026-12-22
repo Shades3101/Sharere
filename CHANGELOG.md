@@ -7,6 +7,15 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-23
+
+The first version of 0.8 sent to installed apps; see 0.8.0 for what's new.
+
+### Fixed
+- Pairing on the same network could be refused at random ("the other device
+  isn't accepting pairing right now"), mostly between laptops with several
+  network addresses. 0.8.0 was held back because of this.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added

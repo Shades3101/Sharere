@@ -7,6 +7,8 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
 ### Added
 - Send over the internet. Paired devices can now reach each other on
   different networks. Sharere tries a direct connection first (hole
@@ -18,6 +20,11 @@ All notable changes to Sharere are recorded here. The format follows
   and older versions ignore the field. CLI: `sharere-cli internet on|off`
   saves it, and `--internet on|off` (or `SHARERE_INTERNET`) sets it for one
   run.
+- While the setting is on, Sharere publishes which relay server your device
+  uses, under its device ID, so paired devices can find it. Your IP address
+  and device name are not published. See docs/SECURITY.md.
+- The free relays are slow (a few MB/s at best, often less) and limit big
+  transfers. Direct connections don't use them for your files.
 - Devices show how they are reached: same network, directly over the
   internet, or via relay. Transfers say when they go through a relay, and
   that this is slower. `sharere-cli devices` and `send` show it too.
@@ -27,6 +34,8 @@ All notable changes to Sharere are recorded here. The format follows
   rate-limited (20 per address and 200 in total every 10 seconds). A device
   that isn't paired can only say hello or pair, and only on the same
   network. At most 16 hellos from unpaired devices run at once.
+
+### Changed
 - Pairing only works on the same network. Trying it with a device reached
   over the internet says so.
 - Over the internet, long round trips no longer count as "the network is

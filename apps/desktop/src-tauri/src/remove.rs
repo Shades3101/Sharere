@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+use tauri::Emitter;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
@@ -97,7 +99,12 @@ async fn tell(app: &AppHandle, kind: MessageDialogKind, text: String) {
 }
 
 /// Unfinished downloads: nothing can resume them without the data.
+/// Not with a data folder of its own: the usual identity may keep its
+/// downloads in the same place, and the names don't say whose they are.
 fn delete_partials(state: &AppState) {
+    if state.data_dir != sharere_core::default_data_dir() {
+        return;
+    }
     sharere_core::transfer::remove_all_partials(&state.settings().download_dir);
 }
 
@@ -131,6 +138,8 @@ async fn remove_with_uninstaller(app: &AppHandle, with_data: bool) -> Result<(),
         }
     }
     if let Err(e) = cmd.spawn() {
+        // Transfers that were running have stopped.
+        let _ = app.emit("sharere://restarted", ());
         let _ = crate::state::start_if_stopped(app).await;
         return Err(format!("Couldn't start the uninstaller: {e}. Remove Sharere in Windows Settings > Apps instead."));
     }

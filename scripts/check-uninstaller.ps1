@@ -26,8 +26,11 @@ function Assert([bool]$Ok, [string]$What) {
 function Install-AndRun {
   Start-Process $Setup "/S" -Wait
   Wait-For { Test-Path $exe } "installed"
+  # The key may be there from before: wait for this start's log line.
+  $log = "$dir\logs\sharere.log.*"
+  $before = @(Select-String -Path $log -Pattern "node started" -ErrorAction SilentlyContinue).Count
   Start-Process $exe "--hidden"
-  Wait-For { (Test-Path "$dir\secret.key") -and (Test-Path "$dir\port") } "Sharere started"
+  Wait-For { @(Select-String -Path $log -Pattern "node started" -ErrorAction SilentlyContinue).Count -gt $before } "Sharere started"
   Set-Content $mine "keep"
 }
 # Like Settings > Remove Sharere: the app is still running when it starts.

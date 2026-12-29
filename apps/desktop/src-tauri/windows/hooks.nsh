@@ -71,7 +71,9 @@
     ; their files when Tauri's part deletes this folder: try for 10 seconds.
     StrCpy $R0 0
     ${While} $R0 < 20
-    ${AndIf} ${FileExists} "$LOCALAPPDATA\${BUNDLEID}\*.*"
+      ${IfNot} ${FileExists} "$LOCALAPPDATA\${BUNDLEID}\*.*"
+        ${ExitWhile}
+      ${EndIf}
       RMDir /r "$LOCALAPPDATA\${BUNDLEID}"
       Sleep 500
       IntOp $R0 $R0 + 1

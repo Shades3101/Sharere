@@ -8,7 +8,7 @@ import {
 import { cn } from "@/lib/utils";
 import { osName } from "@/lib/format";
 import {
-  forget, myDevices, nearbyDevices, needsUpdate, sendCopiedTo, sendFilesTo, setAutoAccept, showHelp,
+  forget, myDevices, nearbyDevices, needsUpdate, openFar, sendCopiedTo, sendFilesTo, setAutoAccept, showHelp,
   startPairing, useStore, type Device,
 } from "@/lib/store";
 import { Section } from "./Section";
@@ -21,6 +21,9 @@ export function Devices() {
     <Section
       title="Send to"
       hint={mine.some((d) => d.online) ? `Drag files onto a device, or press ${paste} to send what you copied` : undefined}
+      action={
+        <Button variant="link" size="sm" className="h-auto p-0" onClick={openFar}>Pair with someone far away</Button>
+      }
     >
       {mine.length > 0 ? (
         <div className="grid grid-cols-[repeat(auto-fill,minmax(190px,1fr))] gap-3.5">
@@ -33,6 +36,9 @@ export function Devices() {
             Install Sharere on your other laptop and open it on the same Wi-Fi. It will show up below under{" "}
             <b className="text-foreground">New devices nearby</b> — click <b className="text-foreground">Pair</b> to
             connect them. You only do this once.
+          </p>
+          <p className="mt-2">
+            In different places? Use <b className="text-foreground">Pair with someone far away</b>.
           </p>
         </div>
       )}

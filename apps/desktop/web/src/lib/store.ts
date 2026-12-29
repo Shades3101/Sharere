@@ -92,6 +92,14 @@ export interface Pairing {
   incoming?: boolean;
   /** "This is my own device": accept its files without asking. */
   own?: boolean;
+  /** Paired with an invite: the other person isn't in the same place. */
+  remote?: boolean;
+}
+
+/** The invite this device made, to pair with someone on another network. */
+export interface Invite {
+  code: string;
+  expires: number;
 }
 
 export type Choosing = { paths: string[]; text?: undefined } | { text: true; paths?: undefined };
@@ -116,6 +124,10 @@ export const state = {
   incoming: [] as TransferInfo[], // offers awaiting a decision ("ask before receiving")
   pair: null as Pairing | null,
   cancelledPairs: new Set<string>(), // peers whose pairing was cancelled while connecting
+  farOpen: false, // the "Pair with someone far away" dialog
+  invite: null as Invite | null,
+  inviteError: null as string | null,
+  invitedPeer: null as string | null, // the device that used this one's invite
   choosing: null as Choosing | null, // waiting for "send to which device?"
   confirm: null as Confirm | null,
   text: null as { title: string; body: string } | null, // received text that wasn't copied
@@ -434,28 +446,103 @@ export function onRestarted() {
     if (t.status === "active") { t.status = "failed"; t.message = "Interrupted when Sharere restarted — try again."; }
   }
   state.incoming = [];
+  state.invite = null; // invites don't survive a restart
   changed();
 }
 
 // ───────────────────────── pairing ─────────────────────────
 
-export async function startPairing(device: Device) {
-  state.cancelledPairs.delete(device.id);
-  state.pair = { peer: device.id, name: device.name, phase: "connecting" };
+export const startPairing = (device: Device) =>
+  runPairing(device.id, device.name, false, () => invoke("pair", { id: device.id }));
+
+/** Shows the pairing dialog while `run` pairs with `id`. */
+async function runPairing(id: string, name: string, remote: boolean, run: () => Promise<unknown>) {
+  state.cancelledPairs.delete(id);
+  state.pair = { peer: id, name, phase: "connecting", remote };
   changed();
   try {
-    await invoke("pair", { id: device.id });
-    if (state.pair && state.pair.peer === device.id) { state.pair = null; changed(); }
-    showInfo(`Paired with ${device.name}. Drag files onto it to send.`);
+    const dev = (await run()) as { name?: string } | null;
+    if (state.pair && state.pair.peer === id) { state.pair = null; changed(); }
+    showInfo(`Paired with ${(remote && dev?.name) || name}. Drag files onto it to send.`);
   } catch (e) {
-    if (state.pair && state.pair.peer === device.id) {
+    if (state.pair && state.pair.peer === id) {
       state.pair = { ...state.pair, phase: "error", error: errText(e) };
       changed();
     }
   } finally {
     // A cancel that never met a code must not decline the next request.
-    state.cancelledPairs.delete(device.id);
+    state.cancelledPairs.delete(id);
   }
+}
+
+// Pairing with someone on another network: one person makes an invite and
+// sends it, the other pastes it. Then both compare the code as usual.
+
+export const INVITE_VALID_MS = 10 * 60 * 1000;
+
+export function openFar() {
+  state.farOpen = true;
+  state.inviteError = null;
+  if (state.invite && state.invite.expires <= Date.now()) state.invite = null;
+  changed();
+}
+
+/** Closing the dialog keeps the invite working: the user may close it to
+ *  go and send the code. Only "Cancel invite" stops it. */
+export function closeFar() {
+  state.farOpen = false;
+  changed();
+}
+
+export async function createInvite() {
+  // From before asking, so the time shown never outlasts the invite.
+  const expires = Date.now() + INVITE_VALID_MS;
+  state.inviteError = null;
+  try {
+    state.invite = { code: await invoke<string>("create_invite"), expires };
+  } catch (e) {
+    state.inviteError = errText(e);
+  }
+  changed();
+}
+
+export function cancelInvite() {
+  state.invite = null;
+  invoke("cancel_invite").catch(() => {});
+  changed();
+}
+
+export async function copyInvite() {
+  try {
+    await invoke("copy_text", { text: state.invite?.code ?? "" });
+    showInfo("Invite copied. Send it to the person you want to pair with.");
+  } catch {
+    showError("Couldn't copy — select the invite and copy it yourself.");
+  }
+}
+
+/** Pairs with the person who sent `text`. False if it isn't an invite. */
+export async function joinInvite(text: string) {
+  state.inviteError = null;
+  let id: string;
+  try {
+    id = await invoke<string>("invite_device", { invite: text });
+  } catch (e) {
+    state.inviteError = errText(e);
+    changed();
+    return false;
+  }
+  state.farOpen = false;
+  runPairing(id, "the other person", true, () => invoke("join_invite", { invite: text }));
+  return true;
+}
+
+/** Someone used this device's invite; the code to compare comes next. */
+function onInviteUsed(peer: string) {
+  state.invite = null;
+  state.invitedPeer = peer;
+  state.farOpen = false;
+  changed();
 }
 
 function onPairCode(ev: { pair_id: string; peer: string; peer_name: string; code: string }) {
@@ -466,13 +553,15 @@ function onPairCode(ev: { pair_id: string; peer: string; peer_name: string; code
     return;
   }
   if (state.pair && state.pair.peer === ev.peer) {
-    state.pair = { ...state.pair, pairId: ev.pair_id, code: ev.code, phase: "confirm" };
+    const name = state.pair.remote ? ev.peer_name : state.pair.name; // unknown until now
+    state.pair = { ...state.pair, name, pairId: ev.pair_id, code: ev.code, phase: "confirm" };
   } else if (state.pair && state.pair.phase !== "error") {
     // Already busy with another pairing: refuse the newcomer.
     invoke("confirm_pair", { pair: ev.pair_id, accept: false });
     return;
   } else {
-    state.pair = { peer: ev.peer, name: ev.peer_name, pairId: ev.pair_id, code: ev.code, phase: "confirm", incoming: true };
+    state.pair = { peer: ev.peer, name: ev.peer_name, pairId: ev.pair_id, code: ev.code, phase: "confirm", incoming: true,
+      remote: ev.peer === state.invitedPeer };
   }
   changed();
 }
@@ -820,6 +909,7 @@ function onEvent(ev: any) {
     case "incoming": queueIncoming(ev.transfer); break;
     case "pair_code": onPairCode(ev); break;
     case "pair_finished": onPairFinished(ev); break;
+    case "invite_used": onInviteUsed(ev.peer); break;
   }
 }
 

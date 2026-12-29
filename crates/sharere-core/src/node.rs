@@ -27,6 +27,7 @@ use crate::{
     events::{Event, TransferInfo},
     gate::Gate,
     hello, identity,
+    invite::{self, Invite, Invites},
     netpath::PathKind,
     pairing,
     proto::{self, close, TransferId, DATA_STREAMS},
@@ -268,6 +269,8 @@ pub struct Node {
 struct Inner {
     router: Router,
     memory: MemoryLookup,
+    /// This device's open invite and the devices admitted through it.
+    invites: Arc<Invites>,
     shared: Arc<Shared>,
     store: Arc<Store>,
     nearby_tx: watch::Sender<NearbyMap>,
@@ -352,7 +355,8 @@ impl Node {
             .keep_alive_interval(Duration::from_secs(4))
             .build();
 
-        let gate = Gate::new(store.clone());
+        let invites = Arc::new(Invites::default());
+        let gate = Gate::new(store.clone(), invites.clone());
         #[cfg(feature = "test-relay")]
         let relay_only = matches!(config.internet, Internet::Test { relay_only: true, .. });
         #[cfg(not(feature = "test-relay"))]
@@ -451,7 +455,14 @@ impl Node {
         let router = Router::builder(endpoint)
             .incoming_filter(gate.filter())
             .accept(hello::ALPN, hello::HelloHandler::new(shared.clone(), store.clone()))
-            .accept(pairing::ALPN, pairing::PairHandler { shared: shared.clone(), store: store.clone(), my_id })
+            .accept(
+                pairing::ALPN,
+                pairing::PairHandler { shared: shared.clone(), store: store.clone(), my_id, invites: invites.clone() },
+            )
+            .accept(
+                invite::ALPN,
+                invite::InviteHandler { invites: invites.clone(), shared: shared.clone(), store: store.clone() },
+            )
             .accept(
                 proto::ALPN,
                 PairedOnly {
@@ -470,6 +481,7 @@ impl Node {
             inner: Arc::new(Inner {
                 router,
                 memory,
+                invites,
                 shared,
                 store,
                 nearby_tx: watch::channel(NearbyMap::new()).0,
@@ -619,11 +631,58 @@ impl Node {
         let path = self.inner.nearby_tx.borrow().get(&with).and_then(|n| n.path);
         if matches!(path, Some(PathKind::Direct | PathKind::Relay)) {
             bail!(
-                "pairing only works on the same network: connect both devices to the same Wi-Fi to pair. \
-                 After that they can send to each other over the internet"
+                "pairing this way only works on the same network: connect both devices to the same Wi-Fi, \
+                 or pair with an invite (Pair with someone far away). After that they can send to each \
+                 other over the internet"
             );
         }
         let dev = pairing::pair(self.endpoint(), &self.inner.shared, &self.inner.store, self.addr_for(with)).await?;
+        self.after_pairing(&dev);
+        Ok(dev)
+    }
+
+    /// Makes an invite for pairing with someone on another network: one
+    /// line of text for the user to send them. It works once, for
+    /// [`invite::VALID_FOR`], and replaces any earlier invite.
+    pub async fn create_invite(&self) -> Result<String> {
+        if !self.config().internet.is_on() {
+            bail!("turn on \"Send over the internet\" in Settings first: invites work over the internet");
+        }
+        // Include the relay when it's known: the other device then finds this
+        // one without waiting for address lookup.
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.endpoint().online()).await;
+        Ok(self.inner.invites.create(self.id(), self.home_relay()).encode())
+    }
+
+    /// Stops the open invite from working.
+    pub fn cancel_invite(&self) {
+        self.inner.invites.cancel();
+    }
+
+    /// The device an invite comes from (to show before joining).
+    pub fn invite_device(&self, invite: &str) -> Result<EndpointId> {
+        Ok(Invite::parse(invite)?.id)
+    }
+
+    /// Pairs with the device that made `invite`, wherever it is: presents
+    /// the invite, then pairs as usual (both screens show the 6-digit code,
+    /// [`Event::PairCode`]).
+    pub async fn join_invite(&self, invite: &str) -> Result<PairedDevice> {
+        let invite = Invite::parse(invite)?;
+        if invite.id == self.id() {
+            bail!("this is your own invite: send it to the person you want to pair with");
+        }
+        if self.inner.store.is_paired(&invite.id) {
+            bail!("you're already paired with this device");
+        }
+        if !self.config().internet.is_on() {
+            bail!("turn on \"Send over the internet\" in Settings first: invites work over the internet");
+        }
+        if let Some(relay) = &invite.relay {
+            self.remember_relay(invite.id, relay.clone());
+        }
+        invite::join(self.endpoint(), &invite).await?;
+        let dev = pairing::pair(self.endpoint(), &self.inner.shared, &self.inner.store, invite.addr()).await?;
         self.after_pairing(&dev);
         Ok(dev)
     }

@@ -66,6 +66,15 @@ enum Cmd {
         /// Device ID, or a unique prefix / device name.
         target: String,
     },
+    /// Pair with someone on another network: prints a one-time invite to
+    /// send them, then waits (and receives, like `listen`). They join with
+    /// `sharere-cli join` or in the app. Works for 10 minutes.
+    Invite,
+    /// Pair with the person who sent you an invite, wherever they are.
+    Join {
+        /// The invite you were sent (sharere-invite-...).
+        invite: String,
+    },
     /// Remove a paired device.
     Forget {
         /// Device ID, or a unique prefix / device name.
@@ -163,7 +172,15 @@ async fn main() -> Result<()> {
         Cmd::Listen { .. } => listen(&node).await,
         Cmd::Send { target, paths, text } => send(&node, &target, paths, text).await,
         Cmd::Devices { wait } => devices(&node, wait).await,
-        Cmd::Pair { target } => pair(&node, &target).await,
+        Cmd::Pair { target } => match resolve(&node, &target).await {
+            Ok(id) => pair(&node, id, None).await,
+            Err(e) => Err(e),
+        },
+        Cmd::Invite => invite(&node).await,
+        Cmd::Join { invite } => match node.invite_device(&invite) {
+            Ok(id) => pair(&node, id, Some(invite)).await,
+            Err(e) => Err(e),
+        },
         Cmd::Forget { target } => {
             let id = resolve(&node, &target).await?;
             if node.forget(&id)? {
@@ -566,11 +583,25 @@ fn device_line(d: &sharere_core::Device) -> String {
     )
 }
 
-async fn pair(node: &Node, target: &str) -> Result<()> {
-    let id = resolve(node, target).await?;
+/// Prints an invite and answers whoever uses it.
+async fn invite(node: &Node) -> Result<()> {
+    let code = node.create_invite().await?;
+    println!("Send this to the person you want to pair with. It works once, for 10 minutes:\n\n{code}\n");
+    println!("They paste it in Sharere (Pair with someone far away), or run: sharere-cli join <invite>");
+    println!("Then compare the 6-digit code with them, on a call or in a message.\n");
+    listen(node).await
+}
+
+/// Pairs with `id`: on this network, or anywhere with its `invite`.
+async fn pair(node: &Node, id: EndpointId, invite: Option<String>) -> Result<()> {
     let mut events = node.events();
     let n = node.clone();
-    let mut task = tokio::spawn(async move { n.pair(id).await });
+    let mut task = tokio::spawn(async move {
+        match invite {
+            Some(i) => n.join_invite(&i).await,
+            None => n.pair(id).await,
+        }
+    });
     println!("Contacting {}...", short(&id));
     let wanted = Arc::new(AtomicBool::new(false));
     let mut input = stdin_lines(wanted.clone());

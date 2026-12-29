@@ -22,7 +22,8 @@ writing; they will drift.
 | Who | What they can do today |
 |---|---|
 | A stranger on the same Wi-Fi | See that a Sharere device is there and its name. Try to pair (you must confirm a code). Can't send files or read traffic. |
-| A stranger on the internet | Nothing, unless they know the device ID: then they can see which relay it uses (from n0's lookup server). Connecting is refused before the handshake when through a relay, and after it when direct. Can't say hello, pair or send. |
+| A stranger on the internet | Nothing, unless they know the device ID: then they can see which relay it uses (from n0's lookup server). Connecting is refused before the handshake when through a relay, and after it when direct. Can't say hello, pair or send. While you have an invite open (10 minutes at most), someone who knows the device ID can connect to present a code, and may learn this device's IP addresses. |
+| Someone who gets hold of your invite | Try to pair, once, in those 10 minutes. You still have to confirm the 6-digit code, so compare it with the person you invited. |
 | n0, which runs the public relays and lookup server | See device IDs, IP addresses, when devices are online, and which devices talk to which, and how much. Can't read or change files. |
 | A paired device you don't fully trust | Offer you files; you're asked first unless you set it to accept without asking. Can't write outside its folder in your downloads. |
 | Malware already on a laptop | Everything the user can do: read `secret.key`, read received files, send files. Sharere can't defend against this. |
@@ -210,7 +211,8 @@ nothing new (it already had the address) and is refused after it.
 
 **Who may connect** (`crates/sharere-core/src/gate.rs`):
 
-- Through a relay: paired devices only, refused before the handshake.
+- Through a relay: paired devices only; others are refused before the
+  handshake. The exception is an open invite (below).
 - From an internet address: must first prove the address (a QUIC retry),
   and is rate-limited: 20 attempts per address and 200 in total every 10
   seconds (`gate.rs:35-39`). Over the limit, packets are ignored.
@@ -224,29 +226,57 @@ nothing new (it already had the address) and is refused after it.
 - At most 16 hellos from unpaired devices run at once (`hello.rs`,
   `gate.rs:42`).
 
-**Pairing stays on the same network.** Strangers on the internet can't
+**Pairing stays on the same network, unless you make an invite.** Without
+one, strangers on the internet can't
 reach pairing at all (above), so they can't spam pairing prompts, keep the
 global pairing wait high, or hold the pairing lock. `Node::pair` also
 refuses up front when the other device was last reached over the internet
 (`node.rs:607-614`). A stranger on the same Wi-Fi can still do what the
 table at the top says.
 
+**Invites** (`crates/sharere-core/src/invite.rs`). To pair with someone on
+another network, the user makes an invite and sends it to them. It holds
+the device ID, the relay URL and a random 128-bit secret.
+
+- While it is open, unpaired devices may connect from anywhere, but only to
+  the invite protocol, which reads one message of at most 256 bytes: the
+  secret. Through relays, 20 such connections are let in every 10 seconds,
+  and 16 are handled at once (shared with hellos).
+- The right secret closes the invite and lets that one device ID, for 5
+  minutes, make one attempt at the normal pairing: commit/reveal, the
+  6-digit code on both screens, and a yes from both users.
+- It closes after one use, 10 minutes, 5 wrong secrets, a newer invite,
+  **Cancel invite**, or a restart. Only a hash of the secret is kept, in
+  memory; it is never logged.
+- The joiner reaches exactly the device named in the invite: its ID is the
+  key the connection is checked against. The 6-digit code protects the
+  inviter: if someone else took the invite from the chat and used it first,
+  the person invited sees no code, or a different one.
+- The cost: while an invite is open, a stranger who already knows the
+  device ID can finish a handshake through a relay, so iroh may tell it this
+  device's IP addresses (see "What a peer learns"). They could also use up
+  the 5 tries, and you'd need a new invite.
+- An invite works while **Visible to my devices** is off: making one is a
+  request to be paired with.
+
 **Tests.** `crates/sharere-core/tests/relay.rs` runs iroh's test relay in
 the test process (no internet): two paired devices with direct connections
 turned off send a file through it and report the relay path; a stranger on
 the same relay can't say hello, pair or send. A second test checks that two
-devices on the same network still connect directly with relays on. Unit
+devices on the same network still connect directly with relays on. A third
+pairs two devices that share only the relay with an invite, and checks that
+no invite, a replaced one and a used one are all refused. Unit
 tests in `gate.rs` and `netpath.rs` cover the limits and the address rules.
 
 ### Checklist
 
 - [x] Hello and pairing closed to the internet by default. Done as "only on
-      this network" (`gate.rs:119-121`), not as a pairing window or ticket.
+      this network" in `gate.rs`, plus one-time invites the user makes.
 - [x] A cap on incoming unpaired connections, in total and per IP: rate limits
       per IP and in total before the handshake (`gate.rs:35-84`), relay
       strangers refused outright, at most 16 unpaired hellos at once.
 - [ ] Per-IP and per-ID pairing limits. Not needed for the internet now
-      (pairing is same-network only, so internet strangers can't reach it),
+      (internet strangers reach pairing only with an invite, once),
       but a stranger on the same Wi-Fi can still keep the global pairing wait
       high, as before.
 - [x] Decide what's published and where: the relay URL only, on n0's DNS

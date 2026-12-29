@@ -108,4 +108,9 @@ pub enum Event {
     },
     /// The list of paired devices changed.
     PairedChanged,
+    /// Someone used this device's invite: pairing with them starts now
+    /// ([`Event::PairCode`] follows).
+    InviteUsed {
+        peer: EndpointId,
+    },
 }

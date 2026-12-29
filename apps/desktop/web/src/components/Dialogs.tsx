@@ -13,15 +13,17 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { describe, size } from "@/lib/format";
 import {
-  answerIncoming, cancelPair, chooseTarget, closeChooser, closeRemove, closeText, confirmPair, copyText,
-  removeApp, saveName, setPairOwn, useStore,
+  answerIncoming, cancelInvite, cancelPair, chooseTarget, closeChooser, closeFar, closeRemove, closeText,
+  confirmPair, copyInvite, copyText, createInvite, joinInvite, removeApp, saveName, setPairOwn, useStore,
 } from "@/lib/store";
 
 export function PairDialog() {
   const { pair: p } = useStore();
   const text = p && {
     connecting: `Contacting ${p.name}…`,
-    confirm: `Check that ${p.name} shows the same code, then confirm on both devices.`,
+    confirm: p.remote
+      ? "Ask the other person which code they see, on a call or in a message. Only confirm if it's the same."
+      : `Check that ${p.name} shows the same code, then confirm on both devices.`,
     waiting: `Waiting for ${p.name} to confirm…`,
     error: p.error || "Pairing didn't complete.",
   }[p.phase];
@@ -58,6 +60,73 @@ export function PairDialog() {
           </Button>
           {p?.phase === "confirm" && <Button onClick={confirmPair}>Codes match</Button>}
         </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** Pairing with someone on another network: make an invite, or use one. */
+export function FarDialog() {
+  const { farOpen, invite, inviteError } = useStore();
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!farOpen) { setText(""); return; }
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [farOpen, invite]);
+  const left = invite ? Math.max(0, Math.ceil((invite.expires - now) / 1000)) : 0;
+  const run = async (f: () => Promise<unknown>) => { setBusy(true); try { await f(); } finally { setBusy(false); } };
+  return (
+    <Dialog open={farOpen} onOpenChange={(open) => { if (!open) closeFar(); }}>
+      <DialogContent className="sm:max-w-md" data-dialog="far">
+        <DialogHeader>
+          <DialogTitle>Pair with someone far away</DialogTitle>
+          <DialogDescription>
+            For someone in another place. One of you makes an invite, the other pastes it. You only do this once.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="grid gap-2.5 rounded-xl border p-4">
+          <p className="font-semibold">Invite someone</p>
+          {invite && left > 0 ? (
+            <>
+              <Textarea readOnly rows={4} value={invite.code} aria-label="Your invite" className="font-mono text-xs break-all" />
+              <p className="text-xs text-muted-foreground">
+                Send it only to the person you want to pair with. It works once, for another{" "}
+                <span className="tabular-nums">{Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}</span>.
+                Keep Sharere running until they join.
+              </p>
+              <div className="flex gap-2">
+                <Button size="sm" onClick={copyInvite}>Copy invite</Button>
+                <Button size="sm" variant="outline" onClick={cancelInvite}>Cancel invite</Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="text-xs text-muted-foreground">
+                {invite ? "The invite expired. Make a new one." : "Makes a code to send them, for example in a chat."}
+              </p>
+              <Button size="sm" className="justify-self-start" disabled={busy} onClick={() => run(createInvite)}>
+                Make an invite
+              </Button>
+            </>
+          )}
+        </div>
+
+        <form
+          className="grid gap-2.5 rounded-xl border p-4"
+          onSubmit={(e) => { e.preventDefault(); if (text.trim()) run(() => joinInvite(text)); }}
+        >
+          <Label htmlFor="join-invite" className="font-semibold">I was sent an invite</Label>
+          <Textarea id="join-invite" rows={3} value={text} placeholder="Paste it here" spellCheck={false}
+            className="font-mono text-xs break-all" onChange={(e) => setText(e.target.value)} />
+          <Button size="sm" type="submit" className="justify-self-start" disabled={busy || !text.trim()}>Join</Button>
+        </form>
+
+        {inviteError && <p role="alert" className="text-sm text-destructive">{inviteError}</p>}
       </DialogContent>
     </Dialog>
   );

@@ -57,7 +57,18 @@ sent again and continues where it left off.
 
 ### Sending over the internet
 
-- Pair on the same Wi-Fi first. Pairing never works over the internet.
+- Pair first: on the same Wi-Fi (above), or with an invite if you are in
+  different places:
+  1. One of you clicks **Pair with someone far away › Make an invite** and
+     sends the text to the other, for example in a chat. Send it only to the
+     person you want to pair with.
+  2. The other clicks **Pair with someone far away**, pastes it and clicks
+     **Join**.
+  3. Both screens show a 6-digit code. Compare it on a call or in a message,
+     and click **Codes match** on both.
+
+  An invite works once, for 10 minutes, while Sharere stays open. On the
+  command line: `sharere-cli invite` and `sharere-cli join <invite>`.
 - After that, a paired laptop on another network shows as online. The
   device shows how it is reached: *Online* (same network), *Online · over
   the internet* (a direct connection), or *Online · via relay*.

@@ -150,3 +150,82 @@ async fn same_network_still_wins_with_relays_on() {
     a.shutdown().await;
     b.shutdown().await;
 }
+
+/// Two people who were never on the same network pair with an invite, and
+/// can then send. Nobody gets in without the right, current invite.
+#[tokio::test]
+async fn an_invite_pairs_devices_on_different_networks() {
+    let (relays, _url, _server) = iroh::test_utils::run_relay_server().await.unwrap();
+    let (da, db, dc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // Relay only: no direct path, as if in different cities.
+    let a = online(config(da.path(), "A", relay_only(&relays))).await;
+    let b = online(config(db.path(), "B", relay_only(&relays))).await;
+    let c = online(config(dc.path(), "Stranger", relay_only(&relays))).await;
+
+    // Without an invite: refused.
+    b.remember_relay(a.id(), a.home_relay().unwrap());
+    let plain = tokio::time::timeout(Duration::from_secs(30), b.pair(a.id())).await;
+    assert!(!matches!(plain, Ok(Ok(_))), "no pairing over the internet without an invite");
+
+    // An invite that was replaced by a newer one doesn't work.
+    let old = a.create_invite().await.unwrap();
+    let invite = a.create_invite().await.unwrap();
+    assert_eq!(b.invite_device(&invite).unwrap(), a.id());
+    let e = tokio::time::timeout(T, c.join_invite(&old)).await.unwrap().unwrap_err();
+    assert!(e.to_string().contains("no longer valid"), "{e:#}");
+    assert!(a.create_invite().await.is_ok(), "still allowed to invite");
+    let invite = a.create_invite().await.unwrap();
+
+    // The right one: both screens show the same code, both confirm.
+    let mut codes = vec![];
+    for n in [&a, &b] {
+        let mut ev = n.events();
+        let n = n.clone();
+        codes.push(tokio::spawn(async move {
+            let mut used = false;
+            loop {
+                match ev.recv().await.unwrap() {
+                    Event::InviteUsed { .. } => used = true,
+                    Event::PairCode { pair_id, code, .. } => {
+                        // "My own device": its files need no answer below.
+                        n.confirm_pair_own(&pair_id, true, true);
+                        return (code, used);
+                    }
+                    _ => {}
+                }
+            }
+        }));
+    }
+    let dev = tokio::time::timeout(T, b.join_invite(&invite)).await.unwrap().unwrap();
+    assert_eq!(dev.id, a.id());
+    let (code_a, used_a) = codes.remove(0).await.unwrap();
+    let (code_b, _) = codes.remove(0).await.unwrap();
+    assert_eq!(code_a, code_b, "both people compare the same code");
+    assert!(used_a, "the inviter hears that the invite was used");
+    assert!(b.is_paired(&a.id()));
+    tokio::time::timeout(T, async {
+        while !a.is_paired(&b.id()) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("A saved B too");
+
+    // It works once.
+    let e = tokio::time::timeout(T, c.join_invite(&invite)).await.unwrap().unwrap_err();
+    assert!(e.to_string().contains("no longer valid"), "{e:#}");
+    assert!(!a.is_paired(&c.id()));
+
+    // Paired for good: files go through, both ways.
+    a.remember_relay(b.id(), b.home_relay().unwrap());
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("hello.txt"), b"hi from another city").unwrap();
+    let paths = vec![src.path().join("hello.txt")];
+    tokio::time::timeout(T, b.send_paths(a.id(), &paths)).await.unwrap().unwrap();
+    assert_eq!(std::fs::read(da.path().join("dl").join("B").join("hello.txt")).unwrap(), b"hi from another city");
+    tokio::time::timeout(T, a.send_text(b.id(), "got it".into())).await.unwrap().unwrap();
+
+    for n in [a, b, c] {
+        n.shutdown().await;
+    }
+}

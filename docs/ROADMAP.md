@@ -48,8 +48,9 @@ changes; a patch release (0.x.y) only fixes bugs.
 | **0.5.0** AirDrop-style receiving | "Paired only / Everyone for 10 minutes / Off", Accept with previews, device icons |
 | **0.6.0** Better than AirDrop | Queue for offline devices, send to several devices, transfer history |
 | **0.7.0** | Shared clipboard (opt-in) |
-| **0.8.0** Phase 2 | Internet sharing through relays, pairing by QR code |
-| **0.9.0** | Phones through the browser (QR code) |
+| **0.8.0** (released) Phase 2 | Internet sharing through relays |
+| **0.9.0** Anyone, anywhere | Pairing with someone on another network, with a one-time invite |
+| **0.10.0** | Phones through the browser (QR code) |
 | **1.0.0** | Signed and notarized installers, a stable protocol promise, full docs |
 
 ## Versioning rules

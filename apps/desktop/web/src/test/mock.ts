@@ -61,6 +61,10 @@ export function installMock(scenario: Scenario) {
       case "clipboard_contents": return m.clip ? Promise.resolve(m.clip) : Promise.reject("The clipboard is empty. Copy files, an image or some text first.");
       case "send_clipboard": return new Promise(() => {});
       case "send_paths": return new Promise((resolve, reject) => m.pendingSends.push({ args, resolve, reject }));
+      case "create_invite": return Promise.resolve("sharere-invite-abc234");
+      case "invite_device": return args.invite.includes("sharere-invite-") ? Promise.resolve("ee55")
+        : Promise.reject("that isn't a Sharere invite: copy the whole code you were sent");
+      case "join_invite": return new Promise((resolve, reject) => { m.pairReply = { resolve, reject }; });
       case "pair": return new Promise((resolve, reject) => { m.pairReply = { resolve, reject }; });
       default: return Promise.resolve(true);
     }

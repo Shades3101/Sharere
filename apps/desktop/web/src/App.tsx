@@ -10,7 +10,7 @@ import {
 import { Activity } from "./components/Activity";
 import { Devices, Help, Nearby } from "./components/Devices";
 import {
-  ChooseDialog, ConfirmDialog, IncomingDialog, NameDialog, PairDialog, RemoveDialog, TextDialog,
+  ChooseDialog, ConfirmDialog, FarDialog, IncomingDialog, NameDialog, PairDialog, RemoveDialog, TextDialog,
 } from "./components/Dialogs";
 import { SettingsDialog } from "./components/Settings";
 
@@ -27,6 +27,7 @@ export default function App() {
         <Activity />
       </main>
       <PairDialog />
+      <FarDialog />
       <IncomingDialog />
       <ChooseDialog />
       <TextDialog />

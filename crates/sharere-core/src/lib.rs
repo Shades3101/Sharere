@@ -7,6 +7,7 @@ mod gate;
 mod hashmemo;
 pub mod hello;
 pub mod identity;
+pub mod invite;
 pub mod netpath;
 pub mod node;
 pub mod pairing;

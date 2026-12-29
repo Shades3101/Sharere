@@ -8,6 +8,14 @@ All notable changes to Sharere are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- Pair with someone far away. Until now, pairing needed both devices on the
+  same network once. Now one person makes an invite (**Pair with someone far
+  away**, or `sharere-cli invite`) and sends it, for example in a chat; the
+  other pastes it (or runs `sharere-cli join`). Both then compare the
+  6-digit code and confirm, as always. An invite works once, for 10 minutes,
+  and five wrong codes close it. Both need this version and **Send over the
+  internet** on. Without an open invite, devices that aren't paired are
+  refused over the internet exactly as before.
 - Settings: **Remove Sharere from this computer**. On a Mac it moves Sharere
   to the Trash, on Windows it starts the uninstaller, and a Linux AppImage
   deletes itself (for the Linux package it shows the command to finish).

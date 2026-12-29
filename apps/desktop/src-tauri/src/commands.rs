@@ -102,6 +102,31 @@ pub async fn pair(state: State<'_, AppState>, id: String) -> R<PairedDevice> {
     node.pair(device_id(&id)?).await.map_err(|e| format!("{e:#}"))
 }
 
+/// An invite for pairing with someone on another network, for the user to
+/// send them.
+#[tauri::command]
+pub async fn create_invite(state: State<'_, AppState>) -> R<String> {
+    state.node().await?.create_invite().await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn cancel_invite(state: State<'_, AppState>) -> R<()> {
+    state.node().await?.cancel_invite();
+    Ok(())
+}
+
+/// The ID of the device an invite comes from; an error if it isn't one.
+#[tauri::command]
+pub async fn invite_device(state: State<'_, AppState>, invite: String) -> R<String> {
+    state.node().await?.invite_device(&invite).map(|id| id.to_string()).map_err(|e| format!("{e:#}"))
+}
+
+/// Pairs with the device that made `invite`.
+#[tauri::command]
+pub async fn join_invite(state: State<'_, AppState>, invite: String) -> R<PairedDevice> {
+    state.node().await?.join_invite(&invite).await.map_err(|e| format!("{e:#}"))
+}
+
 /// Answers a pairing code. `own`: the user said it's their own device, so
 /// its files are accepted without asking.
 #[tauri::command]

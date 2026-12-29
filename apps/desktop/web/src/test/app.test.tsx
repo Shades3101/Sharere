@@ -341,3 +341,58 @@ test("removing a Linux package says how to finish", async () => {
   await step(() => button(dialog("Settings"), "Remove Sharere from this computer…")!.click());
   expect(dialog("Remove Sharere from this computer?")?.textContent).toContain("sudo apt remove sharere");
 });
+
+test("pairing with someone far away: making an invite", async () => {
+  const { m, store, step, dialog, button } = await boot("");
+  await step(() => button(document, "Pair with someone far away")!.click());
+  const far = () => dialog("Pair with someone far away");
+  await step(() => button(far(), "Make an invite")!.click());
+  const shown = () => document.querySelector<HTMLTextAreaElement>('[aria-label="Your invite"]')?.value;
+  expect(shown()).toBe("sharere-invite-abc234");
+  await step(() => button(far(), "Copy invite")!.click());
+  expect(m.copied).toBe("sharere-invite-abc234");
+
+  // Closing the dialog to go and send it doesn't cancel it.
+  await step(() => store.closeFar(), 100);
+  expect(m.count("cancel_invite")).toBe(0);
+  await step(() => store.openFar());
+  expect(shown()).toBe("sharere-invite-abc234");
+  expect(m.count("create_invite")).toBe(1);
+
+  // They joined: the code appears, with words for people who are apart.
+  await step(() => {
+    m.emit("sharere://event", { type: "invite_used", peer: "ff66" });
+    m.emit("sharere://event", { type: "pair_code", pair_id: "p7", peer: "ff66", peer_name: "Sam's PC", code: "111222" });
+  }, 100);
+  expect(far()).toBeNull();
+  const pair = dialog("Pair with Sam's PC");
+  expect(pair?.textContent).toContain("111 222");
+  expect(pair?.textContent).toContain("on a call or in a message");
+  await step(() => button(pair, "Codes match")!.click());
+  expect(m.calls.at(-1)).toEqual(["confirm_pair", { pair: "p7", accept: true, own: false }]);
+  // Used up: the next time there's a fresh start.
+  expect(store.state.invite).toBeNull();
+});
+
+test("pairing with someone far away: using an invite", async () => {
+  const { m, store, rtl, step, dialog, button } = await boot("");
+  await step(() => store.openFar());
+  const box = () => document.getElementById("join-invite") as HTMLTextAreaElement;
+  const join = async (text: string) => {
+    await step(() => rtl.fireEvent.change(box(), { target: { value: text } }));
+    await step(() => button(dialog("Pair with someone far away"), "Join")!.click(), 100);
+  };
+  await join("hello");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("isn't a Sharere invite");
+  expect(m.count("join_invite")).toBe(0);
+
+  await join("sharere-invite-xyz");
+  expect(m.count("join_invite")).toBe(1);
+  expect(dialog("Contacting the other person")).toBeTruthy();
+  await step(() => m.emit("sharere://event", { type: "pair_code", pair_id: "p8", peer: "ee55", peer_name: "Ana's Mac", code: "333444" }));
+  expect(dialog("Pair with Ana's Mac")?.textContent).toContain("333 444");
+
+  // An invite that no longer works says so.
+  await step(() => m.pairReply!.reject("this invite is no longer valid: ask for a new one"));
+  expect(dialog("Pair with Ana's Mac")?.textContent).toContain("no longer valid");
+});

@@ -37,6 +37,7 @@ use tokio::sync::oneshot;
 use crate::{
     events::Event,
     hello::clean_name,
+    invite::Invites,
     proto::hex,
     shared::Shared,
     store::{PairedDevice, Store},
@@ -208,6 +209,7 @@ pub struct PairHandler {
     pub shared: Arc<Shared>,
     pub store: Arc<Store>,
     pub my_id: EndpointId,
+    pub invites: Arc<Invites>,
 }
 
 impl std::fmt::Debug for PairHandler {
@@ -218,10 +220,14 @@ impl std::fmt::Debug for PairHandler {
 
 impl ProtocolHandler for PairHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let res = respond(&self.shared, &self.store, self.my_id, &conn).await;
+        let peer = conn.remote_id();
+        let invited = self.invites.admitted(&peer);
+        let res = respond(&self.shared, &self.store, self.my_id, &conn, invited).await;
         if let Err(e) = &res {
             tracing::debug!("pairing (responder) ended: {e:#}");
         }
+        // An invite allows one pairing attempt, whatever its outcome.
+        self.invites.done(&peer);
         conn.close(0u32.into(), b"bye");
         Ok(())
     }
@@ -232,7 +238,14 @@ async fn refuse(send: &mut SendStream) {
     let _ = send.finish();
 }
 
-async fn respond(shared: &Arc<Shared>, store: &Store, my_id: EndpointId, conn: &Connection) -> Result<()> {
+/// `invited`: the peer used this device's invite (it may be anywhere).
+async fn respond(
+    shared: &Arc<Shared>,
+    store: &Store,
+    my_id: EndpointId,
+    conn: &Connection,
+    invited: bool,
+) -> Result<()> {
     let peer = conn.remote_id();
     // Everything before the lock is time-limited, so an idle connection
     // can't block pairing for everyone else.
@@ -240,8 +253,9 @@ async fn respond(shared: &Arc<Shared>, store: &Store, my_id: EndpointId, conn: &
     let Msg::Start { name, os, commit } = next_step(&mut recv).await? else {
         bail!("unexpected pairing message");
     };
-    // A hidden device doesn't take pairing requests.
-    if !shared.config.advertise {
+    // A hidden device doesn't take pairing requests, except from the device
+    // its user invited.
+    if !shared.config.advertise && !invited {
         refuse(&mut send).await;
         bail!("hidden: pairing request refused");
     }

@@ -942,6 +942,9 @@ impl Node {
                 debug!(%id, name = %h.name, probed, ?path, "device is reachable");
                 self.inner.unanswered.lock().unwrap().remove(&id);
                 self.inner.retry_at.lock().unwrap().remove(&id);
+                if path.is_some_and(|p| p != PathKind::Relay) {
+                    self.inner.shared.note_direct(id, true);
+                }
                 // Only the address the authenticated hello actually came from
                 // is saved: announced ones can be spoofed, even next to the
                 // real one.
@@ -1156,6 +1159,17 @@ impl Node {
                 match nearby.get(&dev.id) {
                     // mDNS shows it's there, and it says hello again when
                     // its name or addresses change: nothing to do.
+                    // (Except how it's reached, when that was over a relay.)
+                    Some(n)
+                        if !n.probed
+                            && n.path != Some(PathKind::Lan)
+                            && !self.inner.shared.in_transfer_with(&dev.id) =>
+                    {
+                        let (addrs, tag) = (n.addrs.clone(), n.tag.clone());
+                        checks.spawn(async move {
+                            node.greet(dev.id, addrs, false, tag).await;
+                        });
+                    }
                     Some(n) if !n.probed => {}
                     // Found by probing (mDNS blocked): still there?
                     // (A running transfer shows that better, and a hello may

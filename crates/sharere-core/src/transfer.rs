@@ -572,10 +572,13 @@ async fn send_on(
 
     // Through a relay: look for a direct path first, before the relay is
     // busy with file data.
-    let my_name = shared.device_name();
+    let idhex = hex(&offer.transfer_id);
+    let mut hints = Hints::new(shared, &idhex);
+    hints.path(conn);
     let left = entries.iter().map(Entry::size).sum::<u64>().saturating_sub(have);
     if left >= direct::WORTH_WAITING {
-        direct::settle(endpoint, conn, &my_name).await;
+        direct::settle(endpoint, shared, conn).await;
+        hints.path(conn);
     }
 
     let files: VecDeque<usize> = (0..entries.len()).filter(|&i| !entries[i].is_dir()).collect();
@@ -601,9 +604,6 @@ async fn send_on(
     // the transfer is slow on its side, if it is.
     let mut said = Said::new(ctl_r);
     let reported = |reason: &str| failed(format!("the other device reported: {}", clean_text(reason)));
-    let idhex = hex(&offer.transfer_id);
-    let mut hints = Hints::new(shared, &idhex);
-    hints.path(conn);
     let total = entries.iter().map(Entry::size).sum();
     let (forced, every) = slow_settings(shared);
     let mut watcher = slow::Watcher::new(conn, progress.clone(), total, false, forced);
@@ -613,7 +613,7 @@ async fn send_on(
         loop {
             tokio::time::sleep(direct::NUDGE_RUNNING).await;
             if PathKind::of(conn) == Some(PathKind::Relay) {
-                direct::nudge(endpoint, conn.remote_id(), &my_name).await;
+                direct::nudge(endpoint, conn.remote_id(), &shared.device_name()).await;
             }
         }
     };
@@ -655,6 +655,8 @@ async fn send_on(
     // Stopped workers note how far they checked (`hashmemo`) before the
     // next attempt starts.
     set.shutdown().await;
+    // How it ended up is what the device list keeps showing.
+    hints.path(conn);
     sent?;
     wire::write_frame(&mut ctl_s, &Done { files: file_count }).await?;
     ctl_s.finish()?;
@@ -724,6 +726,9 @@ impl<'a> Hints<'a> {
             // The kind only, never the address: logs get shared.
             tracing::info!(id = self.id, route = p.describe(), "route");
             self.shared.emit(Event::Path { id: self.id.to_string(), path: p });
+            if p != PathKind::Relay {
+                self.shared.note_direct(conn.remote_id(), true);
+            }
             self.shared.routes.lock().unwrap().insert(conn.remote_id(), p);
             self.shared.routes_changed.notify_one();
         }
@@ -1266,6 +1271,7 @@ async fn receive_accepted(
     // any still running.
     let _ = tokio::time::timeout(Duration::from_secs(2), async { while set.join_next().await.is_some() {} }).await;
     set.shutdown().await;
+    hints.path(conn);
     received?;
     drop(hints);
     if done.is_some_and(|d| d.files != files_total as u64) {

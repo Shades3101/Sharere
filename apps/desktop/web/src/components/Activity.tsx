@@ -31,7 +31,7 @@ function subText(t: Transfer, sending: boolean, textOnly: boolean) {
     const sp = speedOf(t.samples);
     const left = sp > 0 ? (t.total_bytes - t.done) / sp : NaN;
     return t.reconnecting ? `${size(t.done)} of ${size(t.total_bytes)} · Connection lost, reconnecting…`
-      : t.done === 0 && sending ? "Waiting for the other device…"
+      : t.done === 0 && sending ? (t.path === "relay" ? "Looking for a direct connection…" : "Waiting for the other device…")
       : textOnly ? "Sending…"
       : `${size(t.done)} of ${size(t.total_bytes)}${sp > 0 ? ` · ${size(sp)}/s · ${duration(left)} left` : ""}`;
   }
@@ -51,7 +51,7 @@ function TransferRow({ t }: { t: Transfer }) {
   const pct = t.total_bytes ? Math.min(100, (t.done / t.total_bytes) * 100) : (done ? 100 : 0);
   const showBar = (t.status === "active" || paused) && !textOnly;
   const pill = t.status === "active"
-    ? (t.reconnecting ? "Reconnecting" : t.done === 0 && sending ? "Waiting" : textOnly ? "Sending" : `${Math.floor(pct)}%`)
+    ? (t.reconnecting ? "Reconnecting" : t.done === 0 && sending ? (t.path === "relay" ? "Connecting" : "Waiting") : textOnly ? "Sending" : `${Math.floor(pct)}%`)
     : { done: sending ? "Sent" : "Received", failed: "Failed", declined: "Declined", cancelled: "Cancelled", interrupted: "Paused" }[t.status] ?? "";
   const why = slowText(t);
   const Icon = done ? CheckIcon : bad ? XIcon : sending ? ArrowUpIcon : ArrowDownIcon;

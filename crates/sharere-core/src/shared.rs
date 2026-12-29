@@ -150,6 +150,8 @@ pub struct Shared {
     /// How running transfers reach devices, for the device list.
     pub routes: Mutex<HashMap<EndpointId, crate::netpath::PathKind>>,
     pub routes_changed: Notify,
+    /// Devices a send recently found no direct path to, and when.
+    no_direct: Mutex<HashMap<EndpointId, std::time::Instant>>,
 }
 
 impl Shared {
@@ -193,6 +195,7 @@ impl Shared {
             knocked: Notify::new(),
             routes: Default::default(),
             routes_changed: Notify::new(),
+            no_direct: Default::default(),
         })
     }
 
@@ -311,6 +314,21 @@ impl Shared {
     }
 
     /// Transfers running now (either direction, including ones reconnecting).
+    /// Notes whether a direct path to `peer` was found.
+    pub fn note_direct(&self, peer: EndpointId, found: bool) {
+        let mut m = self.no_direct.lock().unwrap();
+        if found {
+            m.remove(&peer);
+        } else {
+            m.insert(peer, std::time::Instant::now());
+        }
+    }
+
+    /// Whether looking for a direct path to `peer` failed within `ago`.
+    pub fn no_direct_within(&self, peer: &EndpointId, ago: std::time::Duration) -> bool {
+        self.no_direct.lock().unwrap().get(peer).is_some_and(|t| t.elapsed() < ago)
+    }
+
     /// Whether a transfer with `peer` is running, either way.
     pub fn in_transfer_with(&self, peer: &EndpointId) -> bool {
         self.transfers.lock().unwrap().values().any(|t| t.peer == *peer)

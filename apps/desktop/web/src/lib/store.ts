@@ -409,6 +409,7 @@ function onPath({ id, path }: { id: string; path: Path }) {
   const t = state.transfers.get(id);
   if (!t) return;
   t.path = path;
+  t.reconnecting = false; // connected, or there would be no route
   changed();
 }
 

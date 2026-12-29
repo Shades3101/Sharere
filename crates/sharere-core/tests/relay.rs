@@ -146,7 +146,16 @@ async fn same_network_still_wins_with_relays_on() {
             seen.push(path);
         }
     }
-    assert_eq!(seen.first(), Some(&PathKind::Lan), "{seen:?}");
+    assert_eq!(seen.last(), Some(&PathKind::Lan), "{seen:?}");
+    // Also for a device found by its announcements, a wrong route doesn't stay.
+    a.pretend_path(b.id(), PathKind::Relay);
+    tokio::time::timeout(Duration::from_secs(22), async {
+        while a.devices().borrow().get(&b.id()).and_then(|d| d.path) != Some(PathKind::Lan) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("corrected by the next check");
     a.shutdown().await;
     b.shutdown().await;
 }
@@ -290,13 +299,16 @@ async fn a_send_finds_the_direct_path_before_using_the_relay() {
     std::fs::write(src.path().join("big.bin"), vec![7u8; 5_000_000]).unwrap();
     let mut ev = b.events();
     tokio::time::timeout(T, b.send_paths(a.id(), &[src.path().join("big.bin")])).await.unwrap().unwrap();
-    let mut seen = vec![];
+    let mut path_at_first_data = None;
+    let mut last = None;
     while let Ok(e) = ev.try_recv() {
-        if let Event::Path { path, .. } = e {
-            seen.push(path);
+        match e {
+            Event::Path { path, .. } => last = Some(path),
+            Event::Progress { done, .. } if done > 0 => path_at_first_data = path_at_first_data.or(last),
+            _ => {}
         }
     }
-    assert!(!seen.is_empty() && !seen.contains(&PathKind::Relay), "{seen:?}");
+    assert_eq!((path_at_first_data, last), (Some(PathKind::Lan), Some(PathKind::Lan)));
 
     // The device list follows: at once with a transfer, and on its own soon.
     let label = |n: &Node, id| n.devices().borrow().get(&id).and_then(|d| d.path);

@@ -14,10 +14,14 @@ use std::time::Duration;
 use iroh::{endpoint::Connection, Endpoint, EndpointAddr, EndpointId, Watcher};
 use tokio::time::Instant;
 
-use crate::{hello, netpath::PathKind};
+use crate::{hello, netpath::PathKind, shared::Shared};
 
 /// How long a send waits for a direct path before using the relay.
 const SETTLE_FOR: Duration = Duration::from_secs(12);
+/// After waiting in vain, later sends (and reconnects) don't wait again for
+/// this long: some networks never let a direct path through. The search goes
+/// on in the background.
+const GIVE_UP_FOR: Duration = Duration::from_secs(5 * 60);
 /// Less than this is through the relay before a direct path would be found.
 pub const WORTH_WAITING: u64 = 1_000_000;
 /// Between tries. iroh ignores a second one within 5 seconds.
@@ -41,22 +45,27 @@ pub async fn nudge(endpoint: &Endpoint, peer: EndpointId, my_name: &str) {
 }
 
 /// Waits until `conn` is direct, for at most [`SETTLE_FOR`], trying a few
-/// times. Returns at once when it isn't going through a relay.
-pub async fn settle(endpoint: &Endpoint, conn: &Connection, my_name: &str) {
-    if !could_improve(endpoint, conn) {
+/// times. Returns at once when it isn't going through a relay, or when that
+/// didn't work a moment ago.
+pub async fn settle(endpoint: &Endpoint, shared: &Shared, conn: &Connection) {
+    let peer = conn.remote_id();
+    if !could_improve(endpoint, conn) || shared.no_direct_within(&peer, GIVE_UP_FOR) {
         return;
     }
     let start = Instant::now();
     let tries = async {
         loop {
             tokio::time::sleep(NUDGE_EVERY).await;
-            nudge(endpoint, conn.remote_id(), my_name).await;
+            nudge(endpoint, peer, &shared.device_name()).await;
         }
     };
     let direct = tokio::select! {
         d = until_direct(endpoint, conn, SETTLE_FOR) => d,
         _ = tries => false,
     };
+    if conn.close_reason().is_none() {
+        shared.note_direct(peer, direct);
+    }
     if direct {
         tracing::info!(after_ms = start.elapsed().as_millis() as u64, "direct path found");
     } else if conn.close_reason().is_none() {

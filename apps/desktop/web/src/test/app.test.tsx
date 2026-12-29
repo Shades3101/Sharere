@@ -410,3 +410,17 @@ test("pairing with someone far away: using an invite", async () => {
   await step(() => m.pairReply!.reject("this invite is no longer valid: ask for a new one"));
   expect(dialog("Pair with Ana's Mac")?.textContent).toContain("no longer valid");
 });
+
+test("a send looking for a direct connection says so", async () => {
+  const { m, step, row } = await boot("");
+  const t = { id: "d1", direction: "send", peer: "aa11", peer_name: "Work PC", files: 1, folders: 0, total_bytes: 5e6, names: ["v.mp4"], has_text: false };
+  const sub = () => row("d1")!.querySelector('[data-part="sub"]')!.textContent;
+  await step(() => m.emit("sharere://event", { type: "started", transfer: t }));
+  expect(sub()).toBe("Waiting for the other device…");
+  await step(() => m.emit("sharere://event", { type: "path", id: "d1", path: "relay" }));
+  expect(sub()).toBe("Looking for a direct connection…");
+  await step(() => m.emit("sharere://event", { type: "reconnecting", id: "d1" }));
+  expect(sub()).toContain("reconnecting");
+  await step(() => m.emit("sharere://event", { type: "path", id: "d1", path: "direct" }));
+  expect(sub()).not.toContain("reconnecting");
+});

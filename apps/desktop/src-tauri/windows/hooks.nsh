@@ -67,14 +67,21 @@
     RMDir "$LOCALAPPDATA\Sharere\clipboard"
     RMDir "$LOCALAPPDATA\Sharere"
 
-    ; The web view's processes end a moment after Sharere and still hold
-    ; their files when Tauri's part deletes this folder: try for 10 seconds.
+    ; The web view's processes end a moment after Sharere. Until then they
+    ; hold their files, or write them again after Tauri's part deleted the
+    ; folder: go on until it has stayed away for 3 seconds (20 at most).
     StrCpy $R0 0
-    ${While} $R0 < 20
-      ${IfNot} ${FileExists} "$LOCALAPPDATA\${BUNDLEID}\*.*"
-        ${ExitWhile}
+    StrCpy $R1 0
+    ${While} $R0 < 40
+      ${If} ${FileExists} "$LOCALAPPDATA\${BUNDLEID}\*.*"
+        RMDir /r "$LOCALAPPDATA\${BUNDLEID}"
+        StrCpy $R1 0
+      ${Else}
+        IntOp $R1 $R1 + 1
+        ${If} $R1 >= 6
+          ${ExitWhile}
+        ${EndIf}
       ${EndIf}
-      RMDir /r "$LOCALAPPDATA\${BUNDLEID}"
       Sleep 500
       IntOp $R0 $R0 + 1
     ${EndWhile}

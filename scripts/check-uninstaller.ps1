@@ -59,12 +59,6 @@ Assert ((Get-FileHash "$dir\secret.key").Hash -eq $key) "an update keeps the key
 Uninstall @("/UPDATE", "/DELETEAPPDATA")
 Assert ((Test-Path "$dir\secret.key") -and (Get-FileHash "$dir\secret.key").Hash -eq $key) "uninstalling for an update keeps the key"
 
-# With the window open, so the web view's processes are still running.
-Start-Process $Setup "/S" -Wait
-Wait-For { Test-Path $exe } "installed"
-Start-Process $exe
-Wait-For { Test-Path "$web\EBWebView" } "the window opened"
-Start-Sleep 10
 # What the web view still runs and keeps, for when this fails.
 function Show-Web([string]$When) {
   $procs = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq "Sharere.exe" -or $_.Name -like "uninst*" -or $_.Name -like "Un_*" -or "$($_.CommandLine)" -like "*app.sharere.desktop*" })
@@ -73,10 +67,21 @@ function Show-Web([string]$When) {
   $procs | ForEach-Object { Write-Host "  $($_.ProcessId) (parent $($_.ParentProcessId)) $($_.Name) $(("$($_.CommandLine)" -split ' ' | Where-Object { $_ -like '--type=*' }) -join ' ')" }
   $files | Select-Object -First 8 | ForEach-Object { Write-Host "  $($_.FullName)" }
 }
-Show-Web "before"
-Uninstall @("/DELETEAPPDATA")
-foreach ($i in 1..5) { Show-Web "after $(2 + 3 * $i) s"; Start-Sleep 3 }
-$left = @(Get-ChildItem $dir -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object Name | Sort-Object)
-Assert (($left -join ",") -eq "my own.txt,not sharere's.txt") "only the user's own files are left (found: $($left -join ', '))"
-Assert (-not (Test-Path $web)) "the web view's data is gone"
+# With the window open, so the web view's processes are still running. More
+# than once: what they do while closing depends on timing.
+foreach ($round in 1..5) {
+  Start-Process $Setup "/S" -Wait
+  Wait-For { Test-Path $exe } "installed"
+  Start-Process $exe
+  Wait-For { Test-Path "$web\EBWebView" } "the window opened"
+  Start-Sleep (2 * $round)
+  Show-Web "before"
+  Uninstall @("/DELETEAPPDATA")
+  # The uninstaller itself takes up to 20 seconds for this.
+  Start-Sleep 20
+  Show-Web "after"
+  $left = @(Get-ChildItem $dir -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object Name | Sort-Object)
+  Assert (($left -join ",") -eq "my own.txt,not sharere's.txt") "round $round`: only the user's own files are left (found: $($left -join ', '))"
+  Assert (-not (Test-Path $web)) "round $round`: the web view's data is gone"
+}
 Remove-Item $dir -Recurse -Force

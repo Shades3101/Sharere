@@ -1,0 +1,33 @@
+name: NAT trial
+
+# Two simulated homes behind strict routers: does a send go direct over
+# IPv6? Compares the released command-line tool with this commit's.
+on:
+  workflow_dispatch:
+  push:
+    branches: [direct-ipv6]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nat-trial-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  trial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p sharere-cli
+      - run: |
+          curl -fsSL -o old https://github.com/Shades3101/sharere-releases/releases/latest/download/sharere-cli-linux
+          chmod +x old scripts/nat-trial.sh
+          for i in 1 2; do
+            sudo -E scripts/nat-trial.sh old "released-$i" || true
+            sudo -E scripts/nat-trial.sh target/debug/sharere-cli "this-commit-$i" || true
+          done
+          sudo -E scripts/nat-trial.sh target/debug/sharere-cli this-commit-blocked blocked || true

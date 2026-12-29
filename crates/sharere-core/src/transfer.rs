@@ -28,6 +28,7 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::{
+    direct,
     events::{Direction, Event, TransferInfo},
     hashmemo::{self, SaveOnExit, Stamp},
     hello::clean_name,
@@ -527,7 +528,7 @@ async fn send_once(
         bail!("connected to the wrong device");
     }
     shared.set_conn(id, &conn);
-    let res = send_on(shared, &conn, offer, sources, progress, heard).await;
+    let res = send_on(endpoint, shared, &conn, offer, sources, progress, heard).await;
     match &res {
         Ok(()) => conn.close(close::OK.into(), b"done"),
         Err(_) if peer_cancelled(&conn) => return Err(TransferError::Cancelled.into()),
@@ -544,6 +545,7 @@ async fn send_once(
 }
 
 async fn send_on(
+    endpoint: &Endpoint,
     shared: &Arc<Shared>,
     conn: &Connection,
     offer: &Offer,
@@ -564,8 +566,17 @@ async fn send_on(
     if offsets.len() != entries.len() || offsets.iter().zip(entries.iter()).any(|(o, e)| *o > e.size()) {
         return Err(failed("the other device sent an invalid reply"));
     }
-    progress.store(offsets.iter().sum(), Ordering::Relaxed);
+    let have: u64 = offsets.iter().sum();
+    progress.store(have, Ordering::Relaxed);
     let offsets = Arc::new(offsets);
+
+    // Through a relay: look for a direct path first, before the relay is
+    // busy with file data.
+    let my_name = shared.device_name();
+    let left = entries.iter().map(Entry::size).sum::<u64>().saturating_sub(have);
+    if left >= direct::WORTH_WAITING {
+        direct::settle(endpoint, conn, &my_name).await;
+    }
 
     let files: VecDeque<usize> = (0..entries.len()).filter(|&i| !entries[i].is_dir()).collect();
     let file_count = files.len() as u64;
@@ -597,9 +608,20 @@ async fn send_on(
     let (forced, every) = slow_settings(shared);
     let mut watcher = slow::Watcher::new(conn, progress.clone(), total, false, forced);
     let mut looks = looks(every);
+    // While it goes through a relay, keep looking for a direct path.
+    let nudges = async {
+        loop {
+            tokio::time::sleep(direct::NUDGE_RUNNING).await;
+            if PathKind::of(conn) == Some(PathKind::Relay) {
+                direct::nudge(endpoint, conn.remote_id(), &my_name).await;
+            }
+        }
+    };
+    tokio::pin!(nudges);
     let sent: Result<()> = async {
         loop {
             tokio::select! {
+                _ = &mut nudges => {}
                 r = set.join_next() => match r {
                     None => break,
                     Some(r) => {

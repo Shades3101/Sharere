@@ -126,6 +126,9 @@ pub async fn query(
     send.finish()?;
     let reply = wire::read_bytes_max(&mut recv, MAX_HELLO).await?.context("peer closed the stream unexpectedly")?;
     let reply = Hello::decode(&reply)?;
+    // A hello through a relay is also a chance to find a direct path, while
+    // nothing else is going on; the address found is kept for next time.
+    crate::direct::settle_hello(endpoint, &conn).await;
     let used = selected_ip(&conn);
     let path = PathKind::of(&conn);
     conn.close(0u32.into(), b"bye");

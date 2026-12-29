@@ -598,6 +598,11 @@ impl Node {
         self.inner.memory.add_endpoint_info(EndpointAddr::from_parts(id, [TransportAddr::Relay(relay)]));
     }
 
+    /// What this network lets through (for diagnostics). No addresses.
+    pub fn network_summary(&self) -> String {
+        crate::direct::describe(self.endpoint())
+    }
+
     /// This device's home relay, once connected to one.
     pub fn home_relay(&self) -> Option<RelayUrl> {
         self.endpoint().addr().relay_urls().next().cloned()

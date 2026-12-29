@@ -282,6 +282,7 @@ pub async fn diagnostics(app: AppHandle, state: State<'_, AppState>) -> R<String
         Ok(node) => {
             let _ = writeln!(out, "This device: {} ({})", node.device_name(), node.id());
             let _ = writeln!(out, "Listening on: {:?}", node.local_addrs());
+            let _ = writeln!(out, "Internet: {}", node.network_summary());
             let _ = writeln!(out, "Devices:");
             for d in node.devices().borrow().values() {
                 let _ = writeln!(

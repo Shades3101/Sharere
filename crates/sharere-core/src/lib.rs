@@ -2,6 +2,7 @@
 //! UI-agnostic — used by both the CLI and the Tauri desktop app.
 
 pub mod bench;
+mod direct;
 pub mod events;
 mod gate;
 mod hashmemo;

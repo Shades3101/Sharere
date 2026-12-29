@@ -258,3 +258,48 @@ async fn an_invite_pairs_devices_on_different_networks() {
         n.shutdown().await;
     }
 }
+
+/// A connection that starts through a relay goes direct before file data is
+/// sent, when a direct path exists: none of it goes through the relay.
+#[tokio::test]
+async fn a_send_finds_the_direct_path_before_using_the_relay() {
+    let (relays, _url, _server) = iroh::test_utils::run_relay_server().await.unwrap();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let far = |dir: &std::path::Path, name: &str| {
+        let mut c = config(dir, name, Internet::Test { relays: relays.clone(), relay_only: false });
+        // They can't see each other announced: only the relay is known.
+        c.mdns_service = format!("shfar{}", name.to_lowercase());
+        c
+    };
+    let a = online(far(da.path(), "A")).await;
+    let b = online(far(db.path(), "B")).await;
+    let answers = [&a, &b].map(|n| {
+        let (mut ev, n) = (n.events(), n.clone());
+        tokio::spawn(async move {
+            while let Ok(e) = ev.recv().await {
+                if let Event::PairCode { pair_id, .. } = e {
+                    n.confirm_pair_own(&pair_id, true, true);
+                }
+            }
+        })
+    });
+    let invite = a.create_invite().await.unwrap();
+    tokio::time::timeout(T, b.join_invite(&invite)).await.unwrap().unwrap();
+
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("big.bin"), vec![7u8; 5_000_000]).unwrap();
+    let mut ev = b.events();
+    tokio::time::timeout(T, b.send_paths(a.id(), &[src.path().join("big.bin")])).await.unwrap().unwrap();
+    let mut seen = vec![];
+    while let Ok(e) = ev.try_recv() {
+        if let Event::Path { path, .. } = e {
+            seen.push(path);
+        }
+    }
+    assert!(!seen.is_empty() && !seen.contains(&PathKind::Relay), "{seen:?}");
+    for t in answers {
+        t.abort();
+    }
+    a.shutdown().await;
+    b.shutdown().await;
+}

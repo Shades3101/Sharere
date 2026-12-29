@@ -38,7 +38,8 @@ use crate::{
     events::Event,
     hello::clean_name,
     invite::Invites,
-    proto::hex,
+    netpath::PathKind,
+    proto::{close, hex},
     shared::Shared,
     store::{PairedDevice, Store},
     wire,
@@ -95,6 +96,13 @@ async fn next_step(recv: &mut RecvStream) -> Result<Msg> {
     tokio::time::timeout(STEP_TIMEOUT, next(recv)).await.map_err(|_| anyhow!("the other device stopped responding"))?
 }
 
+/// Sends our user's answer. Time-limited: a peer that stops reading must not
+/// keep the pairing going.
+async fn decide(send: &mut SendStream, accept: bool) -> bool {
+    let sent = tokio::time::timeout(STEP_TIMEOUT, wire::write_frame(send, &Msg::Decision { accept })).await;
+    matches!(sent, Ok(Ok(())))
+}
+
 /// Shows the code to the local user and exchanges decisions. Always
 /// dismisses the prompt and reports [`Event::PairFinished`], whatever
 /// happens to the connection.
@@ -108,11 +116,13 @@ async fn confirm_and_exchange(
     peer_name: String,
     peer_os: String,
     code: String,
+    remote: bool,
 ) -> Result<PairedDevice> {
+    let _pairing = shared.pairing();
     let pair_id = hex(&rand::random::<[u8; 16]>());
     let (tx, mut rx) = oneshot::channel();
     shared.pending_pairs.lock().unwrap().insert(pair_id.clone(), tx);
-    shared.emit(Event::PairCode { pair_id: pair_id.clone(), peer, peer_name: peer_name.clone(), code });
+    shared.emit(Event::PairCode { pair_id: pair_id.clone(), peer, peer_name: peer_name.clone(), code, remote });
 
     // One deadline for the whole confirmation, the same length on both
     // sides; we wait a little longer for the other side's answer than we
@@ -126,14 +136,14 @@ async fn confirm_and_exchange(
     let (mine, theirs, they_first) = tokio::select! {
         d = tokio::time::timeout_at(deadline, &mut rx) => {
             let mine = matches!(d, Ok(Ok(true)));
-            let sent = wire::write_frame(send, &Msg::Decision { accept: mine }).await.is_ok();
+            let sent = decide(send, mine).await;
             let theirs = mine && sent && said_yes(&theirs_fut.await);
             (mine, theirs, false)
         }
         t = &mut theirs_fut => {
             let theirs = said_yes(&t);
             let mine = theirs && matches!(tokio::time::timeout_at(deadline, &mut rx).await, Ok(Ok(true)));
-            let sent = wire::write_frame(send, &Msg::Decision { accept: mine }).await.is_ok();
+            let sent = decide(send, mine).await;
             (mine && sent, theirs, !theirs)
         }
     };
@@ -167,12 +177,13 @@ async fn confirm_and_exchange(
 }
 
 /// Starts pairing with `addr` (initiator side). Resolves when both users
-/// confirmed, or fails.
+/// confirmed, or fails. `remote`: with an invite, not on this network.
 pub async fn pair(
     endpoint: &Endpoint,
     shared: &Arc<Shared>,
     store: &Store,
     addr: EndpointAddr,
+    remote: bool,
 ) -> Result<PairedDevice> {
     let peer = addr.id;
     let conn = wire::connect(endpoint, addr, ALPN).await?;
@@ -197,7 +208,7 @@ pub async fn pair(
     };
     wire::write_frame(&mut send, &Msg::Reveal { nonce: nonce_i }).await?;
     let code = code(&endpoint.id(), &peer, &nonce_i, &nonce_r);
-    let res = confirm_and_exchange(shared, store, &mut send, &mut recv, peer, name, os, code).await;
+    let res = confirm_and_exchange(shared, store, &mut send, &mut recv, peer, name, os, code, remote).await;
     // Give the final message a moment to be delivered before closing.
     let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     conn.close(0u32.into(), b"bye");
@@ -221,13 +232,18 @@ impl std::fmt::Debug for PairHandler {
 impl ProtocolHandler for PairHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let peer = conn.remote_id();
-        let invited = self.invites.admitted(&peer);
+        // An invite allows one pairing attempt, whatever its outcome.
+        let invited = self.invites.take(&peer);
+        // The gate let several connections in on one admission: only the
+        // first gets it.
+        if !invited && !self.store.is_paired(&peer) && PathKind::of(&conn) != Some(PathKind::Lan) {
+            conn.close(close::NOT_PAIRED.into(), b"not paired");
+            return Ok(());
+        }
         let res = respond(&self.shared, &self.store, self.my_id, &conn, invited).await;
         if let Err(e) = &res {
             tracing::debug!("pairing (responder) ended: {e:#}");
         }
-        // An invite allows one pairing attempt, whatever its outcome.
-        self.invites.done(&peer);
         conn.close(0u32.into(), b"bye");
         Ok(())
     }
@@ -289,7 +305,7 @@ async fn respond(
         bail!("pairing handshake abandoned after {:?}", started.elapsed());
     };
     let code = code(&peer, &my_id, &nonce_i, &nonce_r);
-    confirm_and_exchange(shared, store, &mut send, &mut recv, peer, name, os, code).await?;
+    confirm_and_exchange(shared, store, &mut send, &mut recv, peer, name, os, code, invited).await?;
     // Only a completed pairing resets the slow-down: revealing and then
     // walking away must not wipe it.
     *shared.pairing_aborts.lock().unwrap() = 0;

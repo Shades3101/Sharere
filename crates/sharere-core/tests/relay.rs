@@ -196,6 +196,7 @@ async fn an_invite_pairs_devices_on_different_networks() {
             }
         }));
     }
+    assert!(a.busy(), "no automatic restart while an invite is open");
     let dev = tokio::time::timeout(T, b.join_invite(&invite)).await.unwrap().unwrap();
     assert_eq!(dev.id, a.id());
     let (code_a, used_a) = codes.remove(0).await.unwrap();
@@ -211,6 +212,14 @@ async fn an_invite_pairs_devices_on_different_networks() {
     .await
     .expect("A saved B too");
 
+    tokio::time::timeout(T, async {
+        while a.busy() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("nothing left to wait for once paired");
+
     // It works once.
     let e = tokio::time::timeout(T, c.join_invite(&invite)).await.unwrap().unwrap_err();
     assert!(e.to_string().contains("no longer valid"), "{e:#}");
@@ -224,6 +233,26 @@ async fn an_invite_pairs_devices_on_different_networks() {
     tokio::time::timeout(T, b.send_paths(a.id(), &paths)).await.unwrap().unwrap();
     assert_eq!(std::fs::read(da.path().join("dl").join("B").join("hello.txt")).unwrap(), b"hi from another city");
     tokio::time::timeout(T, a.send_text(b.id(), "got it".into())).await.unwrap().unwrap();
+
+    // B removed A, but A still has B: a new invite puts it right.
+    b.forget(&a.id()).unwrap();
+    let invite = a.create_invite().await.unwrap();
+    let answers = [&a, &b].map(|n| {
+        let (mut ev, n) = (n.events(), n.clone());
+        tokio::spawn(async move {
+            loop {
+                if let Event::PairCode { pair_id, remote, .. } = ev.recv().await.unwrap() {
+                    n.confirm_pair_own(&pair_id, true, true);
+                    return remote;
+                }
+            }
+        })
+    });
+    tokio::time::timeout(T, b.join_invite(&invite)).await.unwrap().unwrap();
+    for remote in answers {
+        assert!(remote.await.unwrap(), "both are told they compare from a distance");
+    }
+    assert!(b.is_paired(&a.id()) && a.is_paired(&b.id()));
 
     for n in [a, b, c] {
         n.shutdown().await;

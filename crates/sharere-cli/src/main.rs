@@ -205,6 +205,7 @@ enum Prompt {
         peer: EndpointId,
         peer_name: String,
         code: String,
+        remote: bool,
     },
     /// Asked after pairing: accept the new device's files without asking?
     Trust {
@@ -240,8 +241,11 @@ impl Prompt {
                 if t.has_text && t.files + t.folders > 0 { " + a message" } else { "" },
                 size(t.total_bytes)
             ),
-            Prompt::Pair { peer_name, code, .. } => {
+            Prompt::Pair { peer_name, code, remote, .. } => {
                 println!("\n{peer_name} wants to pair with this device.");
+                if *remote {
+                    println!("Ask the other person which code they see, on a call or in a message.");
+                }
                 println!("Does the other screen show the code {code}? [y/N]");
             }
             Prompt::Trust { peer_name, .. } => trust_question(peer_name),
@@ -408,8 +412,8 @@ async fn listen(node: &Node) -> Result<()> {
                             None => queue.push_back(Prompt::Transfer(transfer)),
                         }
                     }
-                    Event::PairCode { pair_id, peer, peer_name, code } => {
-                        queue.push_back(Prompt::Pair { id: pair_id, peer, peer_name, code });
+                    Event::PairCode { pair_id, peer, peer_name, code, remote } => {
+                        queue.push_back(Prompt::Pair { id: pair_id, peer, peer_name, code, remote });
                     }
                     Event::PairFinished { pair_id, success, error, .. } => {
                         // Drop the prompt if the other side gave up first.
@@ -641,9 +645,13 @@ async fn pair(node: &Node, id: EndpointId, invite: Option<String>) -> Result<()>
                 Ok(Event::PairCode { pair_id, peer, .. }) if peer != id => {
                     node.confirm_pair(&pair_id, false);
                 }
-                Ok(Event::PairCode { pair_id, peer_name, code, .. }) => {
+                Ok(Event::PairCode { pair_id, peer_name, code, remote, .. }) => {
                     println!("\nPairing code: {code}");
-                    println!("Check that {peer_name} shows the same code, and confirm there too.");
+                    if remote {
+                        println!("Ask the other person which code they see, on a call or in a message.");
+                    } else {
+                        println!("Check that {peer_name} shows the same code, and confirm there too.");
+                    }
                     println!("Same code? [y/N]");
                     prompt = Some(pair_id);
                     wanted.store(true, Ordering::SeqCst);

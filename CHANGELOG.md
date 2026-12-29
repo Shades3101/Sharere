@@ -7,6 +7,8 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-29
+
 ### Added
 - Pair with someone far away. Until now, pairing needed both devices on the
   same network once. Now one person makes an invite (**Pair with someone far

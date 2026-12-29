@@ -12,6 +12,7 @@ export function installMock(scenario: Scenario) {
     pairReply: null as null | { resolve: (v: unknown) => void; reject: (e: unknown) => void },
     failStartup: scenario === "fatal",
     offerUpdate: false,
+    openInvite: null as null | { code: string; ms_left: number },
     pendingPaths: [] as string[], // what "Send with Sharere" handed over
     clip: null as any,
     copied: undefined as string | undefined,
@@ -61,6 +62,7 @@ export function installMock(scenario: Scenario) {
       case "clipboard_contents": return m.clip ? Promise.resolve(m.clip) : Promise.reject("The clipboard is empty. Copy files, an image or some text first.");
       case "send_clipboard": return new Promise(() => {});
       case "send_paths": return new Promise((resolve, reject) => m.pendingSends.push({ args, resolve, reject }));
+      case "open_invite": return Promise.resolve(m.openInvite);
       case "create_invite": return Promise.resolve("sharere-invite-abc234");
       case "invite_device": return args.invite.includes("sharere-invite-") ? Promise.resolve("ee55")
         : Promise.reject("that isn't a Sharere invite: copy the whole code you were sent");

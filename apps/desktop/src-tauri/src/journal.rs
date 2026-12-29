@@ -224,7 +224,13 @@ mod tests {
     #[test]
     fn pairing_requests_last_until_finished() {
         let mut j = Journal::default();
-        j.record(&Event::PairCode { pair_id: "p1".into(), peer: peer(), peer_name: "X".into(), code: "1".into() });
+        j.record(&Event::PairCode {
+            pair_id: "p1".into(),
+            peer: peer(),
+            peer_name: "X".into(),
+            code: "1".into(),
+            remote: true,
+        });
         assert_eq!(types(&j), ["event:pair_code"]);
         j.record(&Event::PairFinished { pair_id: "p1".into(), peer: peer(), success: true, error: None });
         assert!(j.replay().is_empty());

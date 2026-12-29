@@ -33,14 +33,19 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
-use crate::{events::Event, proto::close, shared::Shared, store::Store, wire};
+use crate::{events::Event, proto::close, shared::Shared, wire};
 
 pub const ALPN: &[u8] = b"sharere/invite/1";
 /// How long an invite can be used.
 pub const VALID_FOR: Duration = Duration::from_secs(10 * 60);
 /// How long a device that presented the right secret may take to pair.
 pub const ADMIT_FOR: Duration = Duration::from_secs(5 * 60);
+/// Devices that may be presenting a secret at once.
+const MAX_JOINING: usize = 64;
+/// How long a device may take to present its secret once connected.
+const PRESENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Wrong secrets before the invite is closed.
 pub const MAX_FAILURES: u32 = 5;
 /// What every invite starts with, so it's recognisable in a chat.
@@ -111,19 +116,36 @@ impl Invite {
 
 /// The open invite of this device (at most one), and the devices admitted
 /// to pairing with it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Invites {
     open: Mutex<Option<Open>>,
     admitted: Mutex<HashMap<EndpointId, Instant>>,
+    /// Devices presenting a secret right now. Separate from the slots for
+    /// hellos, so they can't keep out devices on this network.
+    slots: Arc<Semaphore>,
 }
 
-#[derive(Debug)]
+impl Default for Invites {
+    fn default() -> Self {
+        Self { open: Default::default(), admitted: Default::default(), slots: Arc::new(Semaphore::new(MAX_JOINING)) }
+    }
+}
+
 struct Open {
     /// Compared as blake3 hashes: their equality check takes the same time
     /// whatever the input, so timing doesn't reveal the secret.
     secret: blake3::Hash,
+    /// The invite itself, to show it again in a reopened window.
+    text: String,
     expires: Instant,
     failures: u32,
+}
+
+// The secret stays out of logs.
+impl std::fmt::Debug for Open {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Open").field("expires", &self.expires).finish_non_exhaustive()
+    }
 }
 
 /// Why a secret was refused (said to the joiner).
@@ -133,9 +155,14 @@ impl Invites {
     /// Makes a new invite for this device, replacing any open one.
     pub fn create(&self, id: EndpointId, relay: Option<RelayUrl>) -> Invite {
         let secret: [u8; SECRET_LEN] = rand::random();
-        let open = Open { secret: blake3::hash(&secret), expires: Instant::now() + VALID_FOR, failures: 0 };
-        *self.open.lock().unwrap() = Some(open);
-        Invite { id, secret, relay }
+        let invite = Invite { id, secret, relay };
+        *self.open.lock().unwrap() = Some(Open {
+            secret: blake3::hash(&secret),
+            text: invite.encode(),
+            expires: Instant::now() + VALID_FOR,
+            failures: 0,
+        });
+        invite
     }
 
     pub fn cancel(&self) {
@@ -160,9 +187,25 @@ impl Invites {
         self.admitted.lock().unwrap().get(id).is_some_and(|until| now < *until)
     }
 
-    /// The pairing with `id` ended (either way): no second try.
-    pub fn done(&self, id: &EndpointId) {
-        self.admitted.lock().unwrap().remove(id);
+    /// Uses up `id`'s admission; whether it had one. Removed as its pairing
+    /// starts, so several connections at once still get one attempt.
+    pub fn take(&self, id: &EndpointId) -> bool {
+        self.admitted.lock().unwrap().remove(id).is_some_and(|until| Instant::now() < until)
+    }
+
+    /// The text of the open invite and how long it still works.
+    pub fn current(&self) -> Option<(String, Duration)> {
+        let open = self.open.lock().unwrap();
+        let o = open.as_ref()?;
+        let left = o.expires.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        Some((o.text.clone(), left))
+    }
+
+    /// Whether someone may still use an invite or start pairing with it: a
+    /// restart would lose that.
+    pub fn in_use(&self) -> bool {
+        let now = Instant::now();
+        self.is_open_at(now) || self.admitted.lock().unwrap().values().any(|until| now < *until)
     }
 
     /// Checks a secret from `peer`. The right one closes the invite and
@@ -250,7 +293,6 @@ fn refused(e: &anyhow::Error) -> bool {
 pub struct InviteHandler {
     pub invites: Arc<Invites>,
     pub shared: Arc<Shared>,
-    pub store: Arc<Store>,
 }
 
 impl std::fmt::Debug for InviteHandler {
@@ -261,9 +303,7 @@ impl std::fmt::Debug for InviteHandler {
 
 impl ProtocolHandler for InviteHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        // Strangers share a few slots (as for hellos), so many at once
-        // can't tie this device up.
-        let Ok(_slot) = self.shared.strangers.clone().try_acquire_owned() else {
+        let Ok(_slot) = self.invites.slots.clone().try_acquire_owned() else {
             conn.close(0u32.into(), b"busy");
             return Ok(());
         };
@@ -278,22 +318,24 @@ impl ProtocolHandler for InviteHandler {
 impl InviteHandler {
     async fn answer(&self, conn: &Connection) -> Result<()> {
         let peer = conn.remote_id();
-        let (mut send, mut recv) = tokio::time::timeout(STEP_TIMEOUT, conn.accept_bi()).await??;
-        let msg = tokio::time::timeout(STEP_TIMEOUT, wire::expect_frame_max::<Msg>(&mut recv, MAX_MSG)).await??;
+        let (mut send, msg) = tokio::time::timeout(PRESENT_TIMEOUT, async {
+            let (send, mut recv) = conn.accept_bi().await?;
+            anyhow::Ok((send, wire::expect_frame_max::<Msg>(&mut recv, MAX_MSG).await?))
+        })
+        .await??;
         let Msg::Join { secret } = msg else { bail!("unexpected invite message") };
-        let result = if self.store.is_paired(&peer) {
-            Err("you're already paired with this device")
-        } else {
-            self.invites.redeem(peer, &secret, Instant::now())
-        };
+        // A device that is still paired here may join too: its side may have
+        // removed this one, and then pairing again is what puts it right.
+        let result = self.invites.redeem(peer, &secret, Instant::now());
         let ok = result.is_ok();
         let reason = result.err().unwrap_or_default().to_string();
-        wire::write_frame(&mut send, &Msg::Reply { ok, reason }).await?;
-        let _ = send.finish();
         if ok {
             tracing::info!(%peer, "invite used");
             self.shared.emit(Event::InviteUsed { peer });
         }
+        // Time-limited, or a peer that doesn't read could keep its slot.
+        tokio::time::timeout(PRESENT_TIMEOUT, wire::write_frame(&mut send, &Msg::Reply { ok, reason })).await??;
+        let _ = send.finish();
         let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
         Ok(())
     }
@@ -346,8 +388,10 @@ mod tests {
         assert!(!invites.is_open_at(now), "used up");
         assert!(invites.redeem(other, &inv.secret, now).is_err(), "a second use");
         assert!(!invites.admitted_at(&joiner, now + ADMIT_FOR), "pairing has to start soon");
-        invites.done(&joiner);
-        assert!(!invites.admitted_at(&joiner, now));
+        assert!(invites.in_use(), "a restart would lose the admission");
+        assert!(invites.take(&joiner), "its one attempt");
+        assert!(!invites.take(&joiner) && !invites.admitted_at(&joiner, now), "no second one");
+        assert!(!invites.in_use());
     }
 
     #[test]
@@ -377,8 +421,12 @@ mod tests {
         let invites = Invites::default();
         let old = invites.create(id(), None);
         let new = invites.create(id(), None);
+        let (text, left) = invites.current().unwrap();
+        assert_eq!(text, new.encode(), "a reopened window shows the one that works");
+        assert!(left <= VALID_FOR && left > VALID_FOR / 2);
         let now = Instant::now();
         assert!(invites.redeem(id(), &old.secret, now).is_err());
         assert!(invites.redeem(id(), &new.secret, now).is_ok());
+        assert!(invites.current().is_none());
     }
 }

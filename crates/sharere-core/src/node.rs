@@ -459,10 +459,7 @@ impl Node {
                 pairing::ALPN,
                 pairing::PairHandler { shared: shared.clone(), store: store.clone(), my_id, invites: invites.clone() },
             )
-            .accept(
-                invite::ALPN,
-                invite::InviteHandler { invites: invites.clone(), shared: shared.clone(), store: store.clone() },
-            )
+            .accept(invite::ALPN, invite::InviteHandler { invites: invites.clone(), shared: shared.clone() })
             .accept(
                 proto::ALPN,
                 PairedOnly {
@@ -556,9 +553,13 @@ impl Node {
     }
 
     /// Whether anything is going on that a restart would interrupt: a
-    /// transfer running (or reconnecting) or an offer waiting for an answer.
+    /// transfer running (or reconnecting), an offer waiting for an answer, a
+    /// pairing code being compared, or an invite someone may be about to use.
     pub fn busy(&self) -> bool {
-        self.inner.shared.running() > 0 || !self.pending_offers().is_empty()
+        self.inner.shared.running() > 0
+            || !self.pending_offers().is_empty()
+            || self.inner.shared.is_pairing()
+            || self.inner.invites.in_use()
     }
 
     /// Bytes read again to rebuild checksums when transfers resumed (tests).
@@ -636,7 +637,8 @@ impl Node {
                  other over the internet"
             );
         }
-        let dev = pairing::pair(self.endpoint(), &self.inner.shared, &self.inner.store, self.addr_for(with)).await?;
+        let dev =
+            pairing::pair(self.endpoint(), &self.inner.shared, &self.inner.store, self.addr_for(with), false).await?;
         self.after_pairing(&dev);
         Ok(dev)
     }
@@ -652,6 +654,11 @@ impl Node {
         // one without waiting for address lookup.
         let _ = tokio::time::timeout(Duration::from_secs(5), self.endpoint().online()).await;
         Ok(self.inner.invites.create(self.id(), self.home_relay()).encode())
+    }
+
+    /// The invite that is open now, if any, and how long it still works.
+    pub fn open_invite(&self) -> Option<(String, Duration)> {
+        self.inner.invites.current()
     }
 
     /// Stops the open invite from working.
@@ -672,9 +679,6 @@ impl Node {
         if invite.id == self.id() {
             bail!("this is your own invite: send it to the person you want to pair with");
         }
-        if self.inner.store.is_paired(&invite.id) {
-            bail!("you're already paired with this device");
-        }
         if !self.config().internet.is_on() {
             bail!("turn on \"Send over the internet\" in Settings first: invites work over the internet");
         }
@@ -682,7 +686,7 @@ impl Node {
             self.remember_relay(invite.id, relay.clone());
         }
         invite::join(self.endpoint(), &invite).await?;
-        let dev = pairing::pair(self.endpoint(), &self.inner.shared, &self.inner.store, invite.addr()).await?;
+        let dev = pairing::pair(self.endpoint(), &self.inner.shared, &self.inner.store, invite.addr(), true).await?;
         self.after_pairing(&dev);
         Ok(dev)
     }

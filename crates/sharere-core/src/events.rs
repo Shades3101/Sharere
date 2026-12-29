@@ -99,6 +99,8 @@ pub enum Event {
         peer: EndpointId,
         peer_name: String,
         code: String,
+        /// Pairing by invite: the people compare the code from a distance.
+        remote: bool,
     },
     PairFinished {
         pair_id: String,

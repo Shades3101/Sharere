@@ -109,6 +109,19 @@ pub async fn create_invite(state: State<'_, AppState>) -> R<String> {
     state.node().await?.create_invite().await.map_err(|e| format!("{e:#}"))
 }
 
+#[derive(serde::Serialize)]
+pub struct OpenInvite {
+    code: String,
+    ms_left: u64,
+}
+
+/// The invite that is open now, for a window opened after it was made.
+#[tauri::command]
+pub async fn open_invite(state: State<'_, AppState>) -> R<Option<OpenInvite>> {
+    let open = state.node().await?.open_invite();
+    Ok(open.map(|(code, left)| OpenInvite { code, ms_left: left.as_millis() as u64 }))
+}
+
 #[tauri::command]
 pub async fn cancel_invite(state: State<'_, AppState>) -> R<()> {
     state.node().await?.cancel_invite();

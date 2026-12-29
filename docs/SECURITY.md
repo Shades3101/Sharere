@@ -96,7 +96,7 @@ installs an update whose signature matches the public key built into it
 (`apps/desktop/src-tauri/tauri.conf.json:61`, checked by the Tauri updater
 in `apps/desktop/src-tauri/src/update.rs:25-75`). The app checks 30 seconds
 after it starts and then every hour, also with the window closed, and
-installs a verified update once no transfer is running
+installs a verified update once no transfer, invite or pairing is going on
 (`update.rs:13-16`, `:47-84`). `scripts/publish-release.sh` signs the files
 locally, so the key never goes to GitHub; the key's password is read from
 the macOS Keychain, and a password file is only a fallback with a warning
@@ -240,14 +240,14 @@ the device ID, the relay URL and a random 128-bit secret.
 
 - While it is open, unpaired devices may connect from anywhere, but only to
   the invite protocol, which reads one message of at most 256 bytes: the
-  secret. Through relays, 20 such connections are let in every 10 seconds,
-  and 16 are handled at once (shared with hellos).
+  secret, within 5 seconds. Through relays, 20 such connections are let in
+  every 10 seconds, and 64 are handled at once (apart from hellos).
 - The right secret closes the invite and lets that one device ID, for 5
   minutes, make one attempt at the normal pairing: commit/reveal, the
   6-digit code on both screens, and a yes from both users.
 - It closes after one use, 10 minutes, 5 wrong secrets, a newer invite,
-  **Cancel invite**, or a restart. Only a hash of the secret is kept, in
-  memory; it is never logged.
+  **Cancel invite**, or a restart. It is kept in memory only (so a reopened
+  window can show it again), and never logged.
 - The joiner reaches exactly the device named in the invite: its ID is the
   key the connection is checked against. The 6-digit code protects the
   inviter: if someone else took the invite from the chat and used it first,
@@ -255,7 +255,8 @@ the device ID, the relay URL and a random 128-bit secret.
 - The cost: while an invite is open, a stranger who already knows the
   device ID can finish a handshake through a relay, so iroh may tell it this
   device's IP addresses (see "What a peer learns"). They could also use up
-  the 5 tries, and you'd need a new invite.
+  the 5 tries, or crowd out the person you invited by connecting over and
+  over; you'd need a new invite.
 - An invite works while **Visible to my devices** is off: making one is a
   request to be paired with.
 

@@ -127,7 +127,6 @@ export const state = {
   farOpen: false, // the "Pair with someone far away" dialog
   invite: null as Invite | null,
   inviteError: null as string | null,
-  invitedPeer: null as string | null, // the device that used this one's invite
   choosing: null as Choosing | null, // waiting for "send to which device?"
   confirm: null as Confirm | null,
   text: null as { title: string; body: string } | null, // received text that wasn't copied
@@ -480,6 +479,9 @@ async function runPairing(id: string, name: string, remote: boolean, run: () => 
 
 export const INVITE_VALID_MS = 10 * 60 * 1000;
 
+/** Counts changes to the invite, so a late answer doesn't undo one. */
+let inviteChanges = 0;
+
 export function openFar() {
   state.farOpen = true;
   state.inviteError = null;
@@ -499,7 +501,9 @@ export async function createInvite() {
   const expires = Date.now() + INVITE_VALID_MS;
   state.inviteError = null;
   try {
-    state.invite = { code: await invoke<string>("create_invite"), expires };
+    const code = await invoke<string>("create_invite");
+    state.invite = { code, expires };
+    inviteChanges++;
   } catch (e) {
     state.inviteError = errText(e);
   }
@@ -507,6 +511,7 @@ export async function createInvite() {
 }
 
 export function cancelInvite() {
+  inviteChanges++;
   state.invite = null;
   invoke("cancel_invite").catch(() => {});
   changed();
@@ -538,14 +543,14 @@ export async function joinInvite(text: string) {
 }
 
 /** Someone used this device's invite; the code to compare comes next. */
-function onInviteUsed(peer: string) {
+function onInviteUsed() {
+  inviteChanges++;
   state.invite = null;
-  state.invitedPeer = peer;
   state.farOpen = false;
   changed();
 }
 
-function onPairCode(ev: { pair_id: string; peer: string; peer_name: string; code: string }) {
+function onPairCode(ev: { pair_id: string; peer: string; peer_name: string; code: string; remote?: boolean }) {
   // The user cancelled this pairing while it was still connecting.
   if (state.cancelledPairs.has(ev.peer)) {
     state.cancelledPairs.delete(ev.peer);
@@ -561,7 +566,7 @@ function onPairCode(ev: { pair_id: string; peer: string; peer_name: string; code
     return;
   } else {
     state.pair = { peer: ev.peer, name: ev.peer_name, pairId: ev.pair_id, code: ev.code, phase: "confirm", incoming: true,
-      remote: ev.peer === state.invitedPeer };
+      remote: !!ev.remote };
   }
   changed();
 }
@@ -878,6 +883,11 @@ export async function loadState() {
     timers.push(setTimeout(() => checkUpdate(), 5000));
     timers.push(setInterval(() => checkUpdate(), UPDATE_EVERY));
   }
+  // An invite made before this window was opened still works.
+  const before = inviteChanges;
+  const open = await invoke<{ code: string; ms_left: number } | null>("open_invite").catch(() => null);
+  // Unless one was made, used or cancelled while we asked.
+  if (before === inviteChanges) state.invite = open ? { code: open.code, expires: Date.now() + open.ms_left } : null;
   setDevices(await invoke<Device[]>("list_devices"));
   for (const t of await invoke<TransferInfo[]>("pending_offers").catch(() => [])) queueIncoming(t);
   await takePendingPaths();
@@ -909,7 +919,7 @@ function onEvent(ev: any) {
     case "incoming": queueIncoming(ev.transfer); break;
     case "pair_code": onPairCode(ev); break;
     case "pair_finished": onPairFinished(ev); break;
-    case "invite_used": onInviteUsed(ev.peer); break;
+    case "invite_used": onInviteUsed(); break;
   }
 }
 

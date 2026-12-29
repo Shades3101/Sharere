@@ -91,6 +91,7 @@ fn main() {
             commands::pair,
             commands::confirm_pair,
             commands::create_invite,
+            commands::open_invite,
             commands::cancel_invite,
             commands::invite_device,
             commands::join_invite,

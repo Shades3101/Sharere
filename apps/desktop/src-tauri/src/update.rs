@@ -42,7 +42,7 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
 /// (it lives in the tray most of the time): checks soon after starting and
 /// then every hour, downloads a newer version in the background, and
 /// installs it (restarting Sharere) once no transfer is running or waiting
-/// for an answer, so nothing is interrupted. Every download is checked
+/// for an answer, and no invite or pairing is open, so nothing is interrupted. Every download is checked
 /// against the update key before it is installed.
 pub fn keep_up_to_date(app: AppHandle) {
     tauri::async_runtime::spawn(async move {

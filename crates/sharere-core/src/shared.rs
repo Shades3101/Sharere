@@ -137,6 +137,9 @@ pub struct Shared {
     pub pairing_aborts: Mutex<u32>,
     /// Hellos from unpaired devices running now (see `gate::MAX_STRANGERS`).
     pub strangers: Arc<tokio::sync::Semaphore>,
+    /// Held (by [`Shared::pairing`]) from showing a pairing code until both
+    /// sides answered.
+    pairings: Arc<()>,
     /// How far files of interrupted transfers were checked (see `hashmemo`).
     pub memo: crate::hashmemo::HashMemo,
     /// Paired devices that said hello to us, and the address they came
@@ -147,6 +150,15 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// Marks a pairing as going on while the returned value is kept.
+    pub fn pairing(&self) -> Arc<()> {
+        self.pairings.clone()
+    }
+
+    pub fn is_pairing(&self) -> bool {
+        Arc::strong_count(&self.pairings) > 1
+    }
+
     pub fn new(config: NodeConfig) -> Arc<Self> {
         let (events, _) = broadcast::channel(4096);
         let live = Live {
@@ -172,6 +184,7 @@ impl Shared {
             pairing_busy: tokio::sync::Mutex::new(()),
             pairing_aborts: Mutex::new(0),
             strangers: Arc::new(tokio::sync::Semaphore::new(crate::gate::MAX_STRANGERS)),
+            pairings: Arc::new(()),
             memo: Default::default(),
             knocks: Mutex::new(HashMap::new()),
             knocked: Notify::new(),

@@ -362,7 +362,7 @@ test("pairing with someone far away: making an invite", async () => {
   // They joined: the code appears, with words for people who are apart.
   await step(() => {
     m.emit("sharere://event", { type: "invite_used", peer: "ff66" });
-    m.emit("sharere://event", { type: "pair_code", pair_id: "p7", peer: "ff66", peer_name: "Sam's PC", code: "111222" });
+    m.emit("sharere://event", { type: "pair_code", pair_id: "p7", peer: "ff66", peer_name: "Sam's PC", code: "111222", remote: true });
   }, 100);
   expect(far()).toBeNull();
   const pair = dialog("Pair with Sam's PC");
@@ -372,6 +372,20 @@ test("pairing with someone far away: making an invite", async () => {
   expect(m.calls.at(-1)).toEqual(["confirm_pair", { pair: "p7", accept: true, own: false }]);
   // Used up: the next time there's a fresh start.
   expect(store.state.invite).toBeNull();
+  await step(() => m.emit("sharere://event", { type: "pair_finished", pair_id: "p7", peer: "ff66", success: false, error: "no" }));
+  await step(() => store.cancelPair());
+
+  // The same device, now next to this one: words for the same room.
+  await step(() => m.emit("sharere://event", { type: "pair_code", pair_id: "p9", peer: "ff66", peer_name: "Sam's PC", code: "555666", remote: false }));
+  expect(dialog("Pair with Sam's PC")?.textContent).toContain("shows the same code");
+  await step(() => store.cancelPair());
+
+  // A window opened later shows the invite that still works.
+  m.openInvite = { code: "sharere-invite-still", ms_left: 60_000 };
+  await step(() => store.loadState());
+  await step(() => store.openFar());
+  expect(shown()).toBe("sharere-invite-still");
+  expect(m.count("create_invite")).toBe(1);
 });
 
 test("pairing with someone far away: using an invite", async () => {

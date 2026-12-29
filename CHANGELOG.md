@@ -7,6 +7,13 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Settings was taller than the window, so its title and the Save button were
+  cut off. The title and buttons now stay in view and the rest scrolls. No
+  other dialog can outgrow the window either.
+- Settings said pairing needs the same network; since 0.9.0 it can also be
+  done with an invite.
+
 ## [0.9.1] - 2026-12-29
 
 ### Fixed

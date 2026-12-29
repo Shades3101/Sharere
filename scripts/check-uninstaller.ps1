@@ -23,14 +23,18 @@ function Assert([bool]$Ok, [string]$What) {
   }
   Write-Host "ok: $What"
 }
+# How often the log says Sharere started (0 before there is a log).
+function Get-Starts {
+  if (-not (Test-Path "$dir\logs")) { return 0 }
+  @(Get-ChildItem "$dir\logs" -Filter "sharere.log.*" | Select-String -Pattern "node started").Count
+}
 function Install-AndRun {
   Start-Process $Setup "/S" -Wait
   Wait-For { Test-Path $exe } "installed"
   # The key may be there from before: wait for this start's log line.
-  $log = "$dir\logs\sharere.log.*"
-  $before = @(Select-String -Path $log -Pattern "node started" -ErrorAction SilentlyContinue).Count
+  $before = Get-Starts
   Start-Process $exe "--hidden"
-  Wait-For { @(Select-String -Path $log -Pattern "node started" -ErrorAction SilentlyContinue).Count -gt $before } "Sharere started"
+  Wait-For { (Get-Starts) -gt $before } "Sharere started"
   Set-Content $mine "keep"
 }
 # Like Settings > Remove Sharere: the app is still running when it starts.

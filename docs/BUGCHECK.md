@@ -49,7 +49,7 @@ Each of these is marked "no automated test".
 |---|---|---|---|---|
 | 1 | critical | The desktop app didn't compile on Windows or Linux (a macOS-only autostart call). | Call it on macOS only. | Cross-platform `clippy -D warnings`, Windows and Linux. |
 | 2 | high | Drag-and-drop picked the wrong device tile on Retina Macs and Linux (pixel scaling). | Scale coordinates only on Windows. | No automated test (UI). Checked on macOS. |
-| 3 | high | An unpaired device could make the app buffer about 3 GB per connection (QUIC flow control unbounded). | 64 MiB per connection, 16 MiB per stream, few streams. | Code review; `hostile_peer_cannot_break_receiver`. |
+| 3 | high | An unpaired device could make the app buffer about 3 GB per connection (QUIC flow control unbounded). | 64 MiB per connection, 16 MiB per stream (4 MiB since 0.8.2), few streams. | Code review; `hostile_peer_cannot_break_receiver`. |
 | 4 | high | macOS builds were unsigned ("Sharere is damaged" on Apple Silicon). | Ad-hoc signing of the whole bundle. | `codesign --verify` on the built app. |
 | 5, 11 | medium | A retried offer while the prompt was open made both attempts be declined. | Each prompt has a token; the newer attempt takes over. | `retried_offer_takes_over_the_open_prompt` |
 | 6, 10 | medium | Cancel was ignored while connecting or between retries. | Cancel flag registered before connecting; checked everywhere. | `cancel_while_connecting_stops_the_send` |

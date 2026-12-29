@@ -7,6 +7,19 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-29
+
+### Added
+- The log now says which way each transfer goes (same network, direct over
+  the internet, or via relay), and again when that changes. No addresses
+  are logged.
+
+### Fixed
+- On slow lines with long delays, losing a lot of data at once could end the
+  connection in the middle of a transfer ("too many gaps in stream buffer").
+- When that happens anyway, the receiving side now waits for the sender to
+  reconnect and resume, instead of showing the transfer as failed.
+
 ## [0.8.1] - 2026-12-23
 
 The first version of 0.8 sent to installed apps; see 0.8.0 for what's new.

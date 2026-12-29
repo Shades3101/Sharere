@@ -325,10 +325,18 @@ fn peer_cancelled(conn: &Connection) -> bool {
 /// Sharere, as opposed to either side stopping the transfer on purpose:
 /// it can be resumed.
 fn connection_lost(conn: &Connection) -> bool {
-    match conn.close_reason() {
-        Some(ConnectionError::TimedOut | ConnectionError::Reset | ConnectionError::ConnectionClosed(_)) => true,
+    conn.close_reason().is_some_and(resumable)
+}
+
+fn resumable(why: ConnectionError) -> bool {
+    match why {
+        ConnectionError::TimedOut | ConnectionError::Reset | ConnectionError::ConnectionClosed(_) => true,
+        // The QUIC library here gave up on the connection, e.g. too many
+        // gaps in a stream after heavy loss (noq#891). The sender sees that
+        // as `ConnectionClosed` and reconnects.
+        ConnectionError::TransportError(_) => true,
         // An unfinished transfer "closed normally": the sender shut down.
-        Some(ConnectionError::ApplicationClosed(ac)) => ac.error_code == close::OK.into(),
+        ConnectionError::ApplicationClosed(ac) => ac.error_code == close::OK.into(),
         _ => false,
     }
 }
@@ -687,10 +695,12 @@ impl<'a> Hints<'a> {
         Self { shared, id, here: None, there: None, path: None }
     }
     /// Emits [`Event::Path`] when the way the connection goes changes
-    /// (e.g. from a relay to a direct path after hole punching).
+    /// (e.g. from a relay to a direct path after hole punching), and logs it.
     fn path(&mut self, conn: &Connection) {
         if let Some(p) = PathKind::of(conn).filter(|p| Some(*p) != self.path) {
             self.path = Some(p);
+            // The kind only, never the address: logs get shared.
+            tracing::info!(id = self.id, route = p.describe(), "route");
             self.shared.emit(Event::Path { id: self.id.to_string(), path: p });
         }
     }
@@ -1670,6 +1680,17 @@ pub fn cleanup_stale_partials(download_dir: &Path, in_use: &HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The receiver keeps what arrived and waits for the sender when the
+    /// QUIC library ends the connection, instead of calling it failed.
+    #[test]
+    fn a_connection_the_library_gave_up_on_can_be_resumed() {
+        use iroh::endpoint::{TransportError, TransportErrorCode};
+        let gaps = TransportError::new(TransportErrorCode::INTERNAL_ERROR, "too many gaps in stream buffer".into());
+        assert!(resumable(ConnectionError::TransportError(gaps)));
+        assert!(resumable(ConnectionError::TimedOut));
+        assert!(!resumable(ConnectionError::LocallyClosed), "stopped on purpose here");
+    }
 
     #[test]
     fn who_gets_asked() {

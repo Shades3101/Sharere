@@ -70,6 +70,12 @@ const DISCOVERY_WAIT: Duration = Duration::from_secs(4);
 /// Hellos to paired devices that may be on another network (found through
 /// address lookup and maybe a relay) get longer.
 const HELLO_TIMEOUT_INTERNET: Duration = Duration::from_secs(10);
+/// Unread incoming data allowed per stream. The QUIC library ends the whole
+/// connection when one stream has more than 1024 separate pieces waiting
+/// (noq#891). With 16 MiB that happened on slow lines with long delays;
+/// this is few enough packets that random loss can't get there, and still
+/// enough for full speed on all but very long, very fast connections.
+const STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 /// Connection-wide limit on unread incoming data.
 const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 
@@ -151,7 +157,7 @@ impl NodeConfig {
         Self {
             data_dir,
             device_name: default_device_name(),
-            stream_window: 16 * 1024 * 1024,
+            stream_window: STREAM_WINDOW,
             port: 0,
             download_dir: default_download_dir(),
             accept_mode: AcceptMode::Auto,
@@ -1402,6 +1408,14 @@ fn with_gateway_guesses(known: &[SocketAddr], gateways: &[std::net::Ipv4Addr]) -
 
 #[cfg(test)]
 mod tests {
+    /// Random loss of a share p of the packets leaves about p(1-p) pieces per
+    /// packet, a quarter at worst; packets carry at least about 1150 bytes.
+    #[test]
+    fn loss_cannot_leave_more_pieces_than_the_quic_library_allows() {
+        let packets = STREAM_WINDOW / 1150;
+        assert!(packets / 4 < 1024 * 9 / 10, "{} pieces", packets / 4);
+    }
+
     /// The tag changes exactly when what the hello says changes.
     #[test]
     fn info_tag_follows_name_and_protocols() {

@@ -1,6 +1,7 @@
 # Re-runs jobs GitHub cancelled because no machine was free ("The job was
 # not acquired by Runner ... capacity constraints"), up to 2 more times.
-# Real failures are left alone: only runs with a cancelled job are retried.
+# Real failures are left alone, and so are runs cancelled by a person or by a
+# newer commit (see "concurrency" in ci.yml).
 name: Retry cancelled jobs
 
 on:
@@ -10,6 +11,7 @@ on:
 
 permissions:
   actions: write
+  checks: read
 
 jobs:
   retry:
@@ -22,10 +24,17 @@ jobs:
           RUN: ${{ github.event.workflow_run.id }}
           REPO: ${{ github.repository }}
         run: |
-          cancelled=$(gh api "repos/$REPO/actions/runs/$RUN/jobs" --jq '[.jobs[] | select(.conclusion == "cancelled")] | length')
-          if [ "$cancelled" -gt 0 ]; then
-            echo "$cancelled job(s) cancelled: re-running"
+          no_machine=0
+          for job in $(gh api "repos/$REPO/actions/runs/$RUN/jobs" --jq '.jobs[] | select(.conclusion == "cancelled") | .id'); do
+            notes=$(gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message')
+            case "$notes" in
+              *"run was canceled by"* | *"higher priority waiting request"*) echo "Job $job: cancelled on purpose" ;;
+              *"not acquired by Runner"*) no_machine=$((no_machine + 1)) ;;
+            esac
+          done
+          if [ "$no_machine" -gt 0 ]; then
+            echo "No machine for $no_machine job(s): re-running"
             gh run rerun "$RUN" --repo "$REPO" --failed
           else
-            echo "No cancelled jobs: nothing to retry"
+            echo "Nothing to retry"
           fi

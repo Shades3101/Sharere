@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+# A newer commit makes the older one's tests pointless: stop them, GitHub has
+# few Macs. (Installer builds are never stopped this way.)
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 

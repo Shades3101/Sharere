@@ -10,6 +10,10 @@ on:
       - scripts/check-uninstaller.ps1
       - .github/workflows/uninstaller.yml
 
+concurrency:
+  group: uninstaller-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

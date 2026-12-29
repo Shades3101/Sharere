@@ -7,6 +7,16 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Through the internet, Sharere now looks for a direct connection for up to
+  12 seconds before it sends anything bigger than about 1 MB through a relay,
+  and keeps looking while it sends. Before, the search had to compete with
+  the file on the relay, and ran only once a minute.
+- How a device is reached (over the internet, via relay) is kept up to date:
+  from running transfers within seconds, and every 15 seconds while it says
+  "via relay". Before, it could stay wrong for a minute or longer.
+- Copy diagnostics says whether IPv4 and IPv6 work on this network.
+
 ### Fixed
 - Settings was taller than the window, so its title and the Save button were
   cut off. The title and buttons now stay in view and the rest scrolls. No

@@ -52,7 +52,8 @@ for size in (3_600_000, 20_000_000):
     s = Run("hb", "Bob", "send", "Ann", f"{root}/f{size}.bin")
     s.wait(r'(sent id=|not sent)', 170)
     text = ANSI.sub("", s.out)
-    print(f"RESULT {label} {size / 1e6:.1f} MB: {time.time() - t:.0f} s, routes {re.findall(r'route=\"([^\"]+)', text)}"
-          f" {re.findall(r'direct path[^\\n\\r]*|no direct[^\\n\\r]*', text)}", flush=True)
+    routes = re.findall(r'route="([^"]+)', text)
+    notes = re.findall(r"direct path found.*|no direct path.*", text)
+    print(f"RESULT {label} {size / 1e6:.1f} MB: {time.time() - t:.0f} s, routes {routes} {notes}", flush=True)
     s.p.wait(20)
 ann.p.terminate()

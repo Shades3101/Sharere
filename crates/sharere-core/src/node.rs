@@ -1109,6 +1109,26 @@ impl Node {
     /// Re-checks devices that mDNS can't see or that didn't answer yet:
     /// paired devices at their saved addresses (mDNS blocked), and announced
     /// devices whose first hello failed (e.g. a firewall prompt was open).
+    /// Updates how listed devices are reached.
+    fn set_paths(&self, routes: &std::collections::HashMap<EndpointId, PathKind>) {
+        self.inner.nearby_tx.send_if_modified(|m| {
+            let mut changed = false;
+            for (id, path) in routes {
+                if let Some(n) = m.get_mut(id).filter(|n| n.path != Some(*path)) {
+                    n.path = Some(*path);
+                    changed = true;
+                }
+            }
+            changed
+        });
+    }
+
+    /// Tests: shows `id` as reached by `path` until something corrects it.
+    #[doc(hidden)]
+    pub fn pretend_path(&self, id: EndpointId, path: PathKind) {
+        self.set_paths(&[(id, path)].into());
+    }
+
     async fn run_probe(self) {
         let mut round = 0u32;
         loop {
@@ -1138,6 +1158,15 @@ impl Node {
                     // its name or addresses change: nothing to do.
                     Some(n) if !n.probed => {}
                     // Found by probing (mDNS blocked): still there?
+                    // (A running transfer shows that better, and a hello may
+                    // not get through next to it.)
+                    Some(_) if self.inner.shared.in_transfer_with(&dev.id) => {}
+                    // Through a relay: look for a direct path every round.
+                    Some(n) if !recheck && n.path == Some(PathKind::Relay) => {
+                        checks.spawn(async move {
+                            node.greet(dev.id, dev.last_addrs.clone(), true, None).await;
+                        });
+                    }
                     Some(_) if recheck => {
                         checks.spawn(async move {
                             if !node.greet(dev.id, dev.last_addrs.clone(), true, None).await {
@@ -1243,6 +1272,12 @@ impl Node {
             tokio::select! {
                 r = nearby.changed() => if r.is_err() { return },
                 r = paired.changed() => if r.is_err() { return },
+                _ = self.inner.shared.routes_changed.notified() => {
+                    // A transfer knows best how a device is reached now.
+                    let routes = std::mem::take(&mut *self.inner.shared.routes.lock().unwrap());
+                    self.set_paths(&routes);
+                    continue;
+                }
             }
             self.rebuild_devices();
         }

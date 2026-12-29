@@ -297,6 +297,25 @@ async fn a_send_finds_the_direct_path_before_using_the_relay() {
         }
     }
     assert!(!seen.is_empty() && !seen.contains(&PathKind::Relay), "{seen:?}");
+
+    // The device list follows: at once with a transfer, and on its own soon.
+    let label = |n: &Node, id| n.devices().borrow().get(&id).and_then(|d| d.path);
+    let corrected = |n: Node, id, within| async move {
+        tokio::time::timeout(within, async {
+            while label(&n, id) != Some(PathKind::Lan) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+    };
+    corrected(b.clone(), a.id(), T).await.expect("listed as reached directly");
+    b.pretend_path(a.id(), PathKind::Relay);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(label(&b, a.id()), Some(PathKind::Relay));
+    tokio::time::timeout(T, b.send_text(a.id(), "hi".into())).await.unwrap().unwrap();
+    corrected(b.clone(), a.id(), Duration::from_secs(1)).await.expect("a transfer corrects the list at once");
+    b.pretend_path(a.id(), PathKind::Relay);
+    corrected(b.clone(), a.id(), Duration::from_secs(22)).await.expect("the next check corrects the list");
     for t in answers {
         t.abort();
     }

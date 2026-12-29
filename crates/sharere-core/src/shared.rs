@@ -147,6 +147,9 @@ pub struct Shared {
     /// laptop's hotspot, mDNS can miss it) still shows up.
     pub knocks: Mutex<HashMap<EndpointId, std::net::SocketAddr>>,
     pub knocked: Notify,
+    /// How running transfers reach devices, for the device list.
+    pub routes: Mutex<HashMap<EndpointId, crate::netpath::PathKind>>,
+    pub routes_changed: Notify,
 }
 
 impl Shared {
@@ -188,6 +191,8 @@ impl Shared {
             memo: Default::default(),
             knocks: Mutex::new(HashMap::new()),
             knocked: Notify::new(),
+            routes: Default::default(),
+            routes_changed: Notify::new(),
         })
     }
 
@@ -306,6 +311,11 @@ impl Shared {
     }
 
     /// Transfers running now (either direction, including ones reconnecting).
+    /// Whether a transfer with `peer` is running, either way.
+    pub fn in_transfer_with(&self, peer: &EndpointId) -> bool {
+        self.transfers.lock().unwrap().values().any(|t| t.peer == *peer)
+    }
+
     pub fn running(&self) -> usize {
         self.transfers.lock().unwrap().len()
     }

@@ -724,6 +724,8 @@ impl<'a> Hints<'a> {
             // The kind only, never the address: logs get shared.
             tracing::info!(id = self.id, route = p.describe(), "route");
             self.shared.emit(Event::Path { id: self.id.to_string(), path: p });
+            self.shared.routes.lock().unwrap().insert(conn.remote_id(), p);
+            self.shared.routes_changed.notify_one();
         }
     }
     fn here(&mut self, h: Option<SlowReason>) {

@@ -7,6 +7,13 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-29
+
+### Fixed
+- Windows: removing Sharere together with its data while its window was open
+  could leave the window's cache folder behind. The uninstaller now waits
+  until that folder is really gone.
+
 ## [0.9.0] - 2026-12-29
 
 ### Added

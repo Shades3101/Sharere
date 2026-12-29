@@ -65,8 +65,17 @@ Wait-For { Test-Path $exe } "installed"
 Start-Process $exe
 Wait-For { Test-Path "$web\EBWebView" } "the window opened"
 Start-Sleep 10
+# What the web view still runs and keeps, for when this fails.
+function Show-Web([string]$When) {
+  $procs = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq "Sharere.exe" -or $_.Name -like "uninst*" -or $_.Name -like "Un_*" -or "$($_.CommandLine)" -like "*app.sharere.desktop*" })
+  $files = @(Get-ChildItem $web -Recurse -Force -ErrorAction SilentlyContinue)
+  Write-Host "$When`: $($files.Count) left, $($procs.Count) processes"
+  $procs | ForEach-Object { Write-Host "  $($_.ProcessId) (parent $($_.ParentProcessId)) $($_.Name) $(("$($_.CommandLine)" -split ' ' | Where-Object { $_ -like '--type=*' }) -join ' ')" }
+  $files | Select-Object -First 8 | ForEach-Object { Write-Host "  $($_.FullName)" }
+}
+Show-Web "before"
 Uninstall @("/DELETEAPPDATA")
-Start-Sleep 15
+foreach ($i in 1..5) { Show-Web "after $(2 + 3 * $i) s"; Start-Sleep 3 }
 $left = @(Get-ChildItem $dir -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object Name | Sort-Object)
 Assert (($left -join ",") -eq "my own.txt,not sharere's.txt") "only the user's own files are left (found: $($left -join ', '))"
 Assert (-not (Test-Path $web)) "the web view's data is gone"

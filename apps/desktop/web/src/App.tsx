@@ -10,7 +10,7 @@ import {
 import { Activity } from "./components/Activity";
 import { Devices, Help, Nearby } from "./components/Devices";
 import {
-  ChooseDialog, ConfirmDialog, IncomingDialog, NameDialog, PairDialog, TextDialog,
+  ChooseDialog, ConfirmDialog, IncomingDialog, NameDialog, PairDialog, RemoveDialog, TextDialog,
 } from "./components/Dialogs";
 import { SettingsDialog } from "./components/Settings";
 
@@ -32,6 +32,7 @@ export default function App() {
       <TextDialog />
       <NameDialog />
       <SettingsDialog />
+      <RemoveDialog />
       <ConfirmDialog />
       <Toaster position="bottom-center" />
     </TooltipProvider>

@@ -14,6 +14,7 @@ export function installMock(scenario: Scenario) {
     pendingPaths: [] as string[], // what "Send with Sharere" handed over
     clip: null as any,
     copied: undefined as string | undefined,
+    removeFails: null as string | null,
     emit: (name: string, payload: any) => (handlers[name] || []).forEach((h) => h({ payload })),
     count: (cmd: string) => m.calls.filter(([c]) => c === cmd).length,
   };
@@ -46,6 +47,7 @@ export function installMock(scenario: Scenario) {
       case "app_info": return Promise.resolve(structuredClone(info));
       case "diagnostics": return Promise.resolve("Sharere 0.1.0 on macos\n--- recent log ---\nline");
       case "copy_text": m.copied = args.text; return Promise.resolve(null);
+      case "remove_app": return m.removeFails ? Promise.reject(m.removeFails) : new Promise(() => {}); // the real one quits
       case "journal": return Promise.resolve(journal);
       case "take_pending_sends": return Promise.resolve([]);
       case "check_update": return Promise.resolve(m.offerUpdate ? { version: "9.9.9", notes: "Newer" } : null);

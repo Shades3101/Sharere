@@ -8,7 +8,7 @@ import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import {
-  checkUpdate, chooseFolder, closeSettings, copyDiagnostics, openLogs, quit, saveSettings, useStore,
+  checkUpdate, chooseFolder, closeSettings, copyDiagnostics, openLogs, openRemove, quit, saveSettings, useStore,
   type Settings as SettingsT,
 } from "@/lib/store";
 
@@ -86,6 +86,9 @@ export function SettingsDialog() {
                 <Button type="button" variant="link" size="xs" className="h-auto p-0" onClick={copyDiagnostics}>Copy diagnostics</Button>
                 <Button type="button" variant="link" size="xs" className="h-auto p-0" onClick={openLogs}>Open logs folder</Button>
                 <Button type="button" variant="link" size="xs" className="h-auto p-0" onClick={() => checkUpdate(false)}>Check for updates</Button>
+              </p>
+              <p>
+                <Button type="button" variant="link" size="xs" className="h-auto p-0" onClick={openRemove}>Remove Sharere from this computer…</Button>
               </p>
             </div>
 

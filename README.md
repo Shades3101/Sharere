@@ -215,6 +215,14 @@ You can only build each installer on its own OS. The **Build installers**
 GitHub Actions workflow (`.github/workflows/release.yml`) builds all of them:
 see *Releases and updates* below.
 
+### Removing Sharere
+
+Settings > **Remove Sharere from this computer**. On Windows, Settings > Apps
+works too. Linux packages: `sudo apt remove sharere`. Tick the box to also
+delete pairings, settings, logs and this device's key; received files always
+stay. By hand, that data is in `~/Library/Application Support/Sharere` (Mac),
+`%LOCALAPPDATA%\Sharere` (Windows) or `~/.local/share/Sharere` (Linux).
+
 ### Releases and updates
 
 Sharere follows [semantic versioning](docs/ROADMAP.md#versioning-rules).
@@ -231,7 +239,7 @@ To release:
 3. When it has finished, run `scripts/publish-release.sh vX.Y.Z`. It signs
    the update files, writes `latest.json` and publishes everything to the
    public [sharere-releases](https://github.com/Shades3101/sharere-releases)
-   repository. Installed apps (0.2.0 and later) check it every 6 hours and
+   repository. Installed apps (0.2.0 and later) check it every hour and
    offer **Update and restart**.
 
 The apps only install updates signed with Sharere's update key. The key

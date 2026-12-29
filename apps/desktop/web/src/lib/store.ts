@@ -118,6 +118,7 @@ export const state = {
   confirm: null as Confirm | null,
   text: null as { title: string; body: string } | null, // received text that wasn't copied
   settingsOpen: false,
+  removeOpen: false, // "Remove Sharere from this computer?"
   askName: false,
   update: null as { version: string; installing: boolean } | null,
   fatal: null as string | null,
@@ -628,6 +629,31 @@ export async function copyDiagnostics() {
 
 export async function quit() {
   if (await ask("Quit Sharere?", "Your devices won't be able to send you files until you open it again.", "Quit")) invoke("quit");
+}
+
+export function openRemove() {
+  state.settingsOpen = false;
+  state.removeOpen = true;
+  changed();
+}
+
+export function closeRemove() {
+  state.removeOpen = false;
+  changed();
+}
+
+/** Sharere quits when this worked. */
+let removing = false;
+export async function removeApp(withData: boolean) {
+  if (removing) return; // a double-click must not start twice
+  removing = true;
+  try {
+    await invoke("remove_app", { withData });
+  } catch (e) {
+    removing = false;
+    closeRemove();
+    showError(errText(e));
+  }
 }
 
 async function refreshInfo() {

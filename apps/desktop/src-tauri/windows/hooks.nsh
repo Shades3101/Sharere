@@ -40,3 +40,27 @@
   DeleteRegKey HKCU "Software\Classes\*\shell\Sharere"
   DeleteRegKey HKCU "Software\Classes\Directory\shell\Sharere"
 !macroend
+
+; "Delete the application data" in the uninstaller: Tauri's part deletes only
+; the web view's folder, not Sharere's own (this device's key, pairings,
+; settings, logs). By name, because Sharere is installed in that same folder;
+; the folder itself goes only when it's empty. src/remove.rs has the same list.
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    Delete "$LOCALAPPDATA\Sharere\secret.key"
+    Delete "$LOCALAPPDATA\Sharere\secret.tmp"
+    Delete "$LOCALAPPDATA\Sharere\devices.json"
+    Delete "$LOCALAPPDATA\Sharere\devices.tmp"
+    Delete "$LOCALAPPDATA\Sharere\devices.json.corrupt"
+    Delete "$LOCALAPPDATA\Sharere\ask_first.json"
+    Delete "$LOCALAPPDATA\Sharere\ask_first.tmp"
+    Delete "$LOCALAPPDATA\Sharere\settings.json"
+    Delete "$LOCALAPPDATA\Sharere\settings.tmp"
+    Delete "$LOCALAPPDATA\Sharere\port"
+    Delete "$LOCALAPPDATA\Sharere\lock"
+    RMDir /r "$LOCALAPPDATA\Sharere\logs"
+    RMDir /r "$LOCALAPPDATA\Sharere\clipboard"
+    RMDir "$LOCALAPPDATA\Sharere"
+  ${EndIf}
+!macroend

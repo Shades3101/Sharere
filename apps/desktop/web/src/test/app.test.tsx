@@ -296,3 +296,39 @@ test("sending over the internet: path shown, relay sets expectations, setting wa
   expect(await saved).toBe(true);
   expect(m.calls.find(([c]) => c === "save_settings")?.[1].settings.internet).toBe(false);
 });
+
+test("removing Sharere: asks first, keeps the data unless told otherwise, reports a failure", async () => {
+  const { m, store, step, button, dialog, toasts } = await boot("");
+  const removing = () => dialog("Remove Sharere from this computer?");
+  const open = async () => {
+    await step(() => store.openSettings());
+    await step(() => button(dialog("Settings"), "Remove Sharere from this computer…")!.click());
+  };
+  await open();
+  expect(removing()?.textContent).toContain("moves to the Trash");
+  expect(removing()?.textContent).toContain("Files you've received stay");
+  await step(() => button(removing(), "Cancel")!.click());
+  expect(removing()).toBeNull();
+  expect(m.count("remove_app")).toBe(0);
+
+  // The box ticked, then cancelled: not still ticked the next time.
+  const box = () => document.querySelector<HTMLInputElement>('[data-testid="remove-data"]')!;
+  await open();
+  await step(() => box().click());
+  expect(box().checked).toBe(true);
+  await step(() => button(removing(), "Cancel")!.click());
+  m.removeFails = "Couldn't move Sharere to the Trash";
+  await open();
+  expect(box().checked).toBe(false);
+  await step(() => button(removing(), "Remove")!.click());
+  expect(m.calls.filter(([c]) => c === "remove_app").at(-1)?.[1]).toEqual({ withData: false });
+  expect(removing()).toBeNull();
+  expect(toasts().join()).toContain("Couldn't move Sharere to the Trash");
+
+  m.removeFails = null;
+  await open();
+  await step(() => box().click());
+  await step(() => { const b = button(removing(), "Remove")!; b.click(); b.click(); });
+  expect(m.count("remove_app")).toBe(2);
+  expect(m.calls.filter(([c]) => c === "remove_app").at(-1)?.[1]).toEqual({ withData: true });
+});

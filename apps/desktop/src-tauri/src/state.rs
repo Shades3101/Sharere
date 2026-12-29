@@ -127,6 +127,18 @@ async fn start(app: &AppHandle, only_if_stopped: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Stops the node for good (Sharere is being removed).
+#[cfg(not(windows))]
+pub async fn stop_node(state: &AppState) {
+    let _g = state.restart.lock().await;
+    for h in state.forwarders.lock().unwrap().drain(..) {
+        h.abort();
+    }
+    if let Some(node) = state.node.write().await.take() {
+        node.shutdown().await;
+    }
+}
+
 /// Applies settings: name, folder and accept mode take effect at once;
 /// visibility and "Send over the internet" need a restart of the network
 /// side (the window warns first if transfers are running).

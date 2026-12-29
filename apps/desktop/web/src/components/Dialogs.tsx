@@ -13,8 +13,8 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { describe, size } from "@/lib/format";
 import {
-  answerIncoming, cancelPair, chooseTarget, closeChooser, closeText, confirmPair, copyText,
-  saveName, setPairOwn, useStore,
+  answerIncoming, cancelPair, chooseTarget, closeChooser, closeRemove, closeText, confirmPair, copyText,
+  removeApp, saveName, setPairOwn, useStore,
 } from "@/lib/store";
 
 export function PairDialog() {
@@ -136,6 +136,47 @@ export function ConfirmDialog() {
         <AlertDialogFooter>
           <AlertDialogCancel onClick={() => c?.resolve(false)}>Cancel</AlertDialogCancel>
           <AlertDialogAction variant="destructive" onClick={() => c?.resolve(true)}>{c?.ok}</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+/** Settings › Remove Sharere from this computer. */
+export function RemoveDialog() {
+  const { removeOpen, info, transfers } = useStore();
+  const [withData, setWithData] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (removeOpen) { setWithData(false); setBusy(false); }
+  }, [removeOpen]);
+  const running = [...transfers.values()].some((t) => t.status === "active");
+  return (
+    <AlertDialog open={removeOpen} onOpenChange={(open) => { if (!open && !busy) closeRemove(); }}>
+      <AlertDialogContent data-dialog="remove">
+        <AlertDialogHeader>
+          <AlertDialogTitle>Remove Sharere from this computer?</AlertDialogTitle>
+          <AlertDialogDescription>
+            {info?.os === "macos" ? "Sharere moves to the Trash and quits." : "Sharere is uninstalled and quits."}
+            {running && " Transfers in progress stop."} Files you've received stay where they are.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <label className="flex items-start gap-2.5 text-sm">
+          <input type="checkbox" data-testid="remove-data" className="mt-0.5 size-4 accent-primary"
+            checked={withData} onChange={(e) => setWithData(e.target.checked)} />
+          <span>
+            Also delete pairings, settings, logs and this device's key
+            <span className="block text-xs text-muted-foreground">
+              This can't be undone. If you install Sharere again, you'll have to pair your devices again.
+            </span>
+          </span>
+        </label>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy} onClick={closeRemove}>Cancel</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" disabled={busy}
+            onClick={(e) => { e.preventDefault(); setBusy(true); removeApp(withData); }}>
+            Remove
+          </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

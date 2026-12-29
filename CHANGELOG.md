@@ -7,6 +7,16 @@ All notable changes to Sharere are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Settings: **Remove Sharere from this computer**. On a Mac it moves Sharere
+  to the Trash, on Windows it starts the uninstaller, and a Linux AppImage
+  deletes itself. Pairings, settings, logs and this device's key are deleted
+  too if you tick the box. Received files always stay.
+
+### Fixed
+- Windows: "Delete the application data" in the uninstaller left this
+  device's key, pairings, settings and logs behind.
+
 ## [0.8.2] - 2026-12-29
 
 ### Added

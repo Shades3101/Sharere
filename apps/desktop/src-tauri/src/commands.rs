@@ -351,6 +351,12 @@ pub fn quit(app: AppHandle) {
     app.exit(0);
 }
 
+/// Removes Sharere from this computer and quits.
+#[tauri::command]
+pub async fn remove_app(app: AppHandle, with_data: bool) -> R<()> {
+    crate::remove::remove(&app, with_data).await
+}
+
 /// Gives the window a hook to check the app is alive (and its state is managed).
 pub fn managed(app: &AppHandle) -> bool {
     app.try_state::<AppState>().is_some()

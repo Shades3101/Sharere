@@ -96,6 +96,13 @@ pub fn install() {
     }
 }
 
+/// Removes the menu entries (Sharere is being removed).
+pub fn uninstall() {
+    for (path, ..) in entries("") {
+        let _ = fs::remove_file(path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

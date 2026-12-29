@@ -1,0 +1,37 @@
+name: Uninstaller
+
+# Builds the Windows installer and checks what installing, updating and
+# uninstalling leave behind. Only when something about that changed.
+on:
+  push:
+    paths:
+      - apps/desktop/src-tauri/windows/**
+      - apps/desktop/src-tauri/src/remove.rs
+      - scripts/check-uninstaller.ps1
+      - .github/workflows/uninstaller.yml
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Install and uninstall (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/desktop/web/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2.13.0
+      - name: Build the installer
+        working-directory: apps/desktop/src-tauri
+        run: cargo tauri build --debug --bundles nsis
+      - name: Install, update, uninstall
+        shell: pwsh
+        run: scripts/check-uninstaller.ps1 (Get-Item target/debug/bundle/nsis/*-setup.exe).FullName

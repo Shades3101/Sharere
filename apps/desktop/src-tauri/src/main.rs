@@ -6,6 +6,7 @@ mod commands;
 mod journal;
 mod logs;
 mod lowmem;
+mod remove;
 #[cfg(target_os = "macos")]
 mod services;
 #[cfg(target_os = "linux")]
@@ -108,6 +109,7 @@ fn main() {
             commands::save_settings,
             commands::set_autostart,
             commands::quit,
+            commands::remove_app,
         ])
         .setup(|app| {
             let handle = app.handle().clone();

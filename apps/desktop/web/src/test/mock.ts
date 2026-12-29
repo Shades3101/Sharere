@@ -6,6 +6,7 @@ export type Scenario = "" | "fatal" | "welcome" | "reopen";
 export function installMock(scenario: Scenario) {
   const handlers: Record<string, ((e: { payload: any }) => void)[]> = {};
   const m = {
+    info: null as any,
     calls: [] as [string, any][],
     pendingSends: [] as { args: any; resolve: (v: unknown) => void; reject: (e: unknown) => void }[],
     pairReply: null as null | { resolve: (v: unknown) => void; reject: (e: unknown) => void },
@@ -24,10 +25,11 @@ export function installMock(scenario: Scenario) {
     { id: "dd44", name: "Old Laptop", os: "linux", paired: true, online: true, addrs: [], version: "0.0.9", compatible: false },
   ];
   const info = {
-    id: "ff", version: "0.1.0", os: "macos", autostart: false,
+    id: "ff", version: "0.1.0", os: "macos", autostart: false, package: false,
     settings: { device_name: "Me", download_dir: "/x", ask_before_receiving: false, visible: true,
       name_confirmed: scenario !== "welcome" },
   };
+  m.info = info;
   const journal = scenario === "reopen" ? [
     { channel: "event", payload: { type: "started", transfer: { id: "r1", direction: "receive", peer: "aa11", peer_name: "Work PC", files: 1, folders: 0, total_bytes: 10, names: ["photo.jpg"], has_text: false } } },
     { channel: "event", payload: { type: "completed", id: "r1", saved_to: ["/x/photo.jpg"] } },

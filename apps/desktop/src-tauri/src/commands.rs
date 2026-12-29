@@ -33,6 +33,8 @@ pub struct AppInfo {
     os: &'static str,
     settings: Settings,
     autostart: bool,
+    /// Installed as a Linux package (removing it needs one more step).
+    package: bool,
 }
 
 /// `Ok(false)` while starting, `Ok(true)` once running; `Err` if starting failed.
@@ -53,6 +55,7 @@ pub async fn app_info(app: AppHandle, state: State<'_, AppState>) -> R<AppInfo> 
         os: std::env::consts::OS,
         settings: state.settings(),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        package: crate::remove::from_package(),
     })
 }
 

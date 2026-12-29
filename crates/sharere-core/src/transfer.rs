@@ -1652,8 +1652,17 @@ pub fn unique_name(root: &Path, name: &str, is_dir: bool, taken: &mut HashSet<St
 /// Sharere itself created (named `<peer>-<transfer id>`), never the ones in
 /// `in_use`, and judges age by the newest file inside.
 pub fn cleanup_stale_partials(download_dir: &Path, in_use: &HashSet<String>) {
+    remove_partials(download_dir, in_use, Some(Duration::from_secs(2 * 24 * 3600)));
+}
+
+/// Deletes every partial download, however new (Sharere is being removed,
+/// so nothing will resume them).
+pub fn remove_all_partials(download_dir: &Path) {
+    remove_partials(download_dir, &HashSet::new(), None);
+}
+
+fn remove_partials(download_dir: &Path, in_use: &HashSet<String>, older_than: Option<Duration>) {
     let Ok(dir) = std::fs::read_dir(download_dir.join(PARTIAL_DIR)) else { return };
-    let max_age = Duration::from_secs(2 * 24 * 3600);
     for e in dir.flatten() {
         let name = e.file_name();
         let ours = name.to_str().is_some_and(|n| {
@@ -1670,7 +1679,7 @@ pub fn cleanup_stale_partials(download_dir: &Path, in_use: &HashSet<String>) {
                 newest = Some(newest.map_or(a, |n| n.min(a)));
             }
         }
-        if newest.is_some_and(|a| a > max_age) {
+        if older_than.is_none_or(|max| newest.is_some_and(|a| a > max)) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
@@ -1757,6 +1766,20 @@ mod tests {
         cleanup_stale_partials(dir.path(), &HashSet::new());
         assert!(!ours.exists());
         assert!(p.join("my-own-folder").exists());
+    }
+
+    #[test]
+    fn removing_sharere_removes_even_new_partials_but_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(PARTIAL_DIR);
+        let ours = p.join(format!("{}-{}", "a".repeat(16), "b".repeat(32)));
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::write(ours.join("0.part"), b"x").unwrap();
+        std::fs::create_dir_all(p.join("my-own-folder")).unwrap();
+        std::fs::write(dir.path().join("received.txt"), b"x").unwrap();
+        remove_all_partials(dir.path());
+        assert!(!ours.exists());
+        assert!(p.join("my-own-folder").exists() && dir.path().join("received.txt").exists());
     }
 
     /// Regression (review 2): the hourly sweep judged age by the folder's

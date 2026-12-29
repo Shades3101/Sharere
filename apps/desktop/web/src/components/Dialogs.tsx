@@ -157,17 +157,19 @@ export function RemoveDialog() {
         <AlertDialogHeader>
           <AlertDialogTitle>Remove Sharere from this computer?</AlertDialogTitle>
           <AlertDialogDescription>
-            {info?.os === "macos" ? "Sharere moves to the Trash and quits." : "Sharere is uninstalled and quits."}
+            {info?.os === "macos" ? "Sharere moves to the Trash and quits."
+              : info?.package ? "Sharere removes its menu and login entries and quits. Then finish in a terminal with: sudo apt remove sharere."
+              : "Sharere is uninstalled and quits."}
             {running && " Transfers in progress stop."} Files you've received stay where they are.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <label className="flex items-start gap-2.5 text-sm">
           <input type="checkbox" data-testid="remove-data" className="mt-0.5 size-4 accent-primary"
-            checked={withData} onChange={(e) => setWithData(e.target.checked)} />
+            disabled={busy} checked={withData} onChange={(e) => setWithData(e.target.checked)} />
           <span>
             Also delete pairings, settings, logs and this device's key
             <span className="block text-xs text-muted-foreground">
-              This can't be undone. If you install Sharere again, you'll have to pair your devices again.
+              Unfinished downloads too. This can't be undone. If you install Sharere again, you'll have to pair your devices again.
             </span>
           </span>
         </label>

@@ -128,7 +128,6 @@ async fn start(app: &AppHandle, only_if_stopped: bool) -> anyhow::Result<()> {
 }
 
 /// Stops the node for good (Sharere is being removed).
-#[cfg(not(windows))]
 pub async fn stop_node(state: &AppState) {
     let _g = state.restart.lock().await;
     for h in state.forwarders.lock().unwrap().drain(..) {

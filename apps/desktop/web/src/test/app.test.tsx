@@ -330,5 +330,14 @@ test("removing Sharere: asks first, keeps the data unless told otherwise, report
   await step(() => box().click());
   await step(() => { const b = button(removing(), "Remove")!; b.click(); b.click(); });
   expect(m.count("remove_app")).toBe(2);
+  expect(box().disabled).toBe(true); // too late to change it
   expect(m.calls.filter(([c]) => c === "remove_app").at(-1)?.[1]).toEqual({ withData: true });
+});
+
+test("removing a Linux package says how to finish", async () => {
+  const { m, store, step, button, dialog } = await boot("");
+  Object.assign(m.info, { os: "linux", package: true });
+  await step(() => store.openSettings());
+  await step(() => button(dialog("Settings"), "Remove Sharere from this computer…")!.click());
+  expect(dialog("Remove Sharere from this computer?")?.textContent).toContain("sudo apt remove sharere");
 });

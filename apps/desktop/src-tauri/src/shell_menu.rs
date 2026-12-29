@@ -19,7 +19,7 @@ const LABEL: &str = "Send with Sharere";
 /// The program to run: the AppImage itself when running from one (its
 /// mounted inside path changes on every start).
 fn program() -> Option<PathBuf> {
-    std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok())
+    crate::remove::appimage().or_else(|| std::env::current_exe().ok())
 }
 
 /// Quotes for a POSIX shell.

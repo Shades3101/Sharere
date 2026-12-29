@@ -217,10 +217,13 @@ see *Releases and updates* below.
 
 ### Removing Sharere
 
-Settings > **Remove Sharere from this computer**. On Windows, Settings > Apps
-works too. Linux packages: `sudo apt remove sharere`. Tick the box to also
-delete pairings, settings, logs and this device's key; received files always
-stay. By hand, that data is in `~/Library/Application Support/Sharere` (Mac),
+Settings > **Remove Sharere from this computer**. Tick the box to also delete
+pairings, settings, logs, this device's key and unfinished downloads; received
+files always stay. On Windows, Settings > Apps works too and has the same
+choice (unfinished downloads stay in `.partial` in the download folder). If
+you installed the Linux package, finish with `sudo apt remove sharere`.
+
+By hand, that data is in `~/Library/Application Support/Sharere` (Mac),
 `%LOCALAPPDATA%\Sharere` (Windows) or `~/.local/share/Sharere` (Linux).
 
 ### Releases and updates

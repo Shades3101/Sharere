@@ -6,19 +6,15 @@
 //! Sharere is installed in that same folder, and people keep odd things in
 //! odd places. Received files are never touched.
 
-#[cfg(any(not(windows), test))]
 use std::path::{Path, PathBuf};
 
-use tauri::AppHandle;
-#[cfg(not(windows))]
-use tauri::Manager;
+use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
-#[cfg(not(windows))]
-use crate::state::AppState;
+use crate::state::{stop_node, AppState};
 
 /// Everything Sharere keeps in its data folder. `windows/hooks.nsh` deletes
 /// the same ones (a test compares them).
-#[cfg(any(not(windows), test))]
 const DATA_FILES: &[&str] = &[
     "secret.key",
     "secret.tmp",
@@ -32,19 +28,25 @@ const DATA_FILES: &[&str] = &[
     "port",
     "lock",
 ];
-#[cfg(any(not(windows), test))]
-const DATA_DIRS: &[&str] = &["logs", "clipboard"];
+/// And in folders inside it: (folder, how the names start, how they end).
+const DATA_IN_FOLDERS: &[(&str, &str, &str)] =
+    &[("logs", "sharere.log.", ""), ("logs", "crash.log", ""), ("clipboard", "Clipboard image ", ".png")];
 
-/// Deletes Sharere's own files from its data folder, then the folder if
-/// nothing else is in it. Returns what couldn't be deleted.
-#[cfg(any(not(windows), test))]
+/// Deletes Sharere's own files from its data folder, then the folders if
+/// nothing else is in them. Returns what couldn't be deleted.
 fn delete_data(dir: &Path) -> Vec<PathBuf> {
-    let files = DATA_FILES.iter().map(|f| (dir.join(f), false));
-    let dirs = DATA_DIRS.iter().map(|d| (dir.join(d), true));
+    let mut ours: Vec<PathBuf> = DATA_FILES.iter().map(|f| dir.join(f)).collect();
+    for (folder, start, end) in DATA_IN_FOLDERS {
+        for e in std::fs::read_dir(dir.join(folder)).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(start) && name.ends_with(end) {
+                ours.push(e.path());
+            }
+        }
+    }
     let mut left = Vec::new();
-    for (path, is_dir) in files.chain(dirs) {
-        let r = if is_dir { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
-        match r {
+    for path in ours {
+        match std::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 tracing::warn!("couldn't delete {}: {e}", path.display());
                 left.push(path);
@@ -52,27 +54,56 @@ fn delete_data(dir: &Path) -> Vec<PathBuf> {
             _ => {}
         }
     }
-    #[cfg(target_os = "macos")]
-    let _ = std::fs::remove_file(dir.join(".DS_Store"));
-    let _ = std::fs::remove_dir(dir);
+    let folders = DATA_IN_FOLDERS.iter().map(|(f, ..)| dir.join(f)).chain([dir.to_path_buf()]);
+    for folder in folders {
+        #[cfg(target_os = "macos")]
+        let _ = std::fs::remove_file(folder.join(".DS_Store"));
+        let _ = std::fs::remove_dir(folder); // only if empty
+    }
     left
 }
 
-/// Removes the app. With `with_data` also pairings, settings, logs and this
-/// device's key. Sharere quits when it worked; after an error nothing has
-/// changed.
+/// Removes the app. With `with_data` also pairings, settings, logs, this
+/// device's key and unfinished downloads. Sharere quits when it worked;
+/// after an error it's still installed.
 pub async fn remove(app: &AppHandle, with_data: bool) -> Result<(), String> {
-    remove_program(with_data)?;
-    tracing::info!(with_data, "Sharere removed from this computer");
+    #[cfg(windows)]
+    remove_with_uninstaller(app, with_data).await?;
     #[cfg(not(windows))]
-    clean_up(app, with_data).await;
+    {
+        remove_program()?;
+        let left = clean_up(app, with_data).await;
+        if !left.is_empty() {
+            let list: Vec<_> = left.iter().map(|p| p.display().to_string()).collect();
+            let text = format!("Sharere was removed, but these couldn't be deleted:\n\n{}", list.join("\n"));
+            tell(app, MessageDialogKind::Warning, text).await;
+        }
+        #[cfg(target_os = "linux")]
+        if from_package() {
+            let text = format!("To finish removing Sharere, run this in a terminal:\n\n{PACKAGE_COMMAND}");
+            tell(app, MessageDialogKind::Info, text).await;
+        }
+    }
+    tracing::info!(with_data, "Sharere removed from this computer");
     app.exit(0);
     Ok(())
 }
 
-/// The uninstaller deletes the rest too, once Sharere has quit.
+/// A message that stays until it's read: the window is about to go.
+#[cfg(not(windows))]
+async fn tell(app: &AppHandle, kind: MessageDialogKind, text: String) {
+    let dialog = app.dialog().message(text).title("Sharere").kind(kind);
+    let _ = tokio::task::spawn_blocking(move || dialog.blocking_show()).await;
+}
+
+/// Unfinished downloads: nothing can resume them without the data.
+fn delete_partials(state: &AppState) {
+    sharere_core::transfer::remove_all_partials(&state.settings().download_dir);
+}
+
+/// The uninstaller does the rest, once Sharere has quit.
 #[cfg(windows)]
-fn remove_program(with_data: bool) -> Result<(), String> {
+async fn remove_with_uninstaller(app: &AppHandle, with_data: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let uninstaller = exe.with_file_name("uninstall.exe");
     if !uninstaller.is_file() {
@@ -81,15 +112,33 @@ fn remove_program(with_data: bool) -> Result<(), String> {
     let mut cmd = std::process::Command::new(uninstaller);
     // Shows its progress but asks nothing: the user has just confirmed.
     cmd.arg("/P");
+    let state = app.state::<AppState>();
     if with_data {
-        cmd.arg("/DELETEAPPDATA");
+        stop_node(&state).await;
+        delete_partials(&state);
+        if state.data_dir == sharere_core::default_data_dir() {
+            cmd.arg("/DELETEAPPDATA");
+        } else {
+            // The uninstaller only knows the usual folder, which then
+            // belongs to another Sharere identity.
+            let left = delete_data(&state.data_dir);
+            if !left.is_empty() {
+                let list: Vec<_> = left.iter().map(|p| p.display().to_string()).collect();
+                let text = format!("These couldn't be deleted:\n\n{}", list.join("\n"));
+                let dialog = app.dialog().message(text).title("Sharere").kind(MessageDialogKind::Warning);
+                let _ = tokio::task::spawn_blocking(move || dialog.blocking_show()).await;
+            }
+        }
     }
-    cmd.spawn().map_err(|e| format!("Couldn't start the uninstaller: {e}"))?;
+    if let Err(e) = cmd.spawn() {
+        let _ = crate::state::start_if_stopped(app).await;
+        return Err(format!("Couldn't start the uninstaller: {e}. Remove Sharere in Windows Settings > Apps instead."));
+    }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn remove_program(_with_data: bool) -> Result<(), String> {
+fn remove_program() -> Result<(), String> {
     use objc2_foundation::{NSFileManager, NSString, NSURL};
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let bundle = installed_bundle(&exe)?;
@@ -117,16 +166,41 @@ fn installed_bundle(exe: &Path) -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn remove_program(_with_data: bool) -> Result<(), String> {
-    let Some(image) = std::env::var_os("APPIMAGE") else {
-        return Err("Sharere was installed as a package. Remove it with: sudo apt remove sharere".into());
-    };
-    std::fs::remove_file(&image).map_err(|e| format!("Couldn't delete {}: {e}", Path::new(&image).display()))
+const PACKAGE_COMMAND: &str = "sudo apt remove sharere";
+
+/// Whether Sharere was installed as a package, which only the package
+/// manager can remove.
+pub fn from_package() -> bool {
+    #[cfg(target_os = "linux")]
+    return appimage().is_none();
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
-/// What the uninstaller does on Windows.
+/// The AppImage Sharere runs from. `APPIMAGE` alone isn't proof: programs
+/// started from another AppImage (a terminal, say) inherit that one's.
+#[cfg(target_os = "linux")]
+pub fn appimage() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    appimage_of(&exe, std::env::var_os("APPIMAGE")?.as_ref(), std::env::var_os("APPDIR")?.as_ref())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn appimage_of(exe: &Path, image: &Path, mounted_at: &Path) -> Option<PathBuf> {
+    let inside = exe.canonicalize().ok()?.starts_with(mounted_at.canonicalize().ok()?);
+    (inside && mounted_at.parent().is_some()).then(|| image.to_path_buf())
+}
+
+/// A package stays for the package manager; see [`remove`].
+#[cfg(target_os = "linux")]
+fn remove_program() -> Result<(), String> {
+    let Some(image) = appimage() else { return Ok(()) };
+    std::fs::remove_file(&image).map_err(|e| format!("Couldn't delete {}: {e}", image.display()))
+}
+
+/// What the uninstaller does on Windows. Returns what couldn't be deleted.
 #[cfg(not(windows))]
-async fn clean_up(app: &AppHandle, with_data: bool) {
+async fn clean_up(app: &AppHandle, with_data: bool) -> Vec<PathBuf> {
     use tauri_plugin_autostart::ManagerExt as _;
     let login = app.autolaunch();
     if login.is_enabled().unwrap_or(false) {
@@ -138,13 +212,16 @@ async fn clean_up(app: &AppHandle, with_data: bool) {
     crate::shell_menu::uninstall();
     let state = app.state::<AppState>();
     // Before deleting: a running node would write its files again.
-    crate::state::stop_node(&state).await;
-    if with_data {
-        delete_data(&state.data_dir);
-        for p in window_data(app) {
-            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
-        }
+    stop_node(&state).await;
+    if !with_data {
+        return Vec::new();
     }
+    delete_partials(&state); // first: the settings say where they are
+    let left = delete_data(&state.data_dir);
+    for p in window_data(app) {
+        let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+    }
+    left
 }
 
 /// What the system keeps for the window (caches and the like), all under
@@ -179,14 +256,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("Sharere");
         std::fs::create_dir_all(data.join("logs")).unwrap();
-        std::fs::write(data.join("logs/sharere.log.2026-12-29"), b"x").unwrap();
+        std::fs::create_dir_all(data.join("clipboard")).unwrap();
+        for f in ["logs/sharere.log.2026-12-29", "logs/crash.log", "clipboard/Clipboard image 2026-12-29 (1).png"] {
+            std::fs::write(data.join(f), b"x").unwrap();
+        }
+        std::fs::write(data.join("logs/other.txt"), b"keep").unwrap();
         for f in DATA_FILES {
             std::fs::write(data.join(f), b"x").unwrap();
         }
         std::fs::write(data.join("my own.txt"), b"keep").unwrap();
         assert!(delete_data(&data).is_empty());
-        let left: Vec<_> = std::fs::read_dir(&data).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(left, ["my own.txt"]);
+        let mut left: Vec<_> = std::fs::read_dir(&data).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["logs", "my own.txt"]);
+        assert_eq!(std::fs::read_dir(data.join("logs")).unwrap().count(), 1, "someone else's file stays");
+        std::fs::remove_file(data.join("logs/other.txt")).unwrap();
         // With nothing else in it, the folder goes too, and again is fine.
         std::fs::remove_file(data.join("my own.txt")).unwrap();
         assert!(delete_data(&data).is_empty());
@@ -218,9 +302,37 @@ mod tests {
         for f in DATA_FILES {
             assert!(hooks.contains(&format!("Delete \"$LOCALAPPDATA\\Sharere\\{f}\"")), "{f}");
         }
-        for d in DATA_DIRS {
-            assert!(hooks.contains(&format!("RMDir /r \"$LOCALAPPDATA\\Sharere\\{d}\"")), "{d}");
+        for (folder, start, end) in DATA_IN_FOLDERS {
+            let line = format!("Delete \"$LOCALAPPDATA\\Sharere\\{folder}\\{start}*{end}\"");
+            assert!(hooks.contains(&line), "{line}");
         }
+        // It would empty the target of a linked folder.
+        assert!(!hooks.contains("RMDir /r \"$LOCALAPPDATA\\Sharere"));
+    }
+
+    /// Something that can't be deleted is reported, not passed over.
+    #[test]
+    fn what_stays_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder in the key's place can't be deleted as a file.
+        std::fs::create_dir_all(dir.path().join("secret.key/x")).unwrap();
+        std::fs::write(dir.path().join("devices.json"), b"x").unwrap();
+        assert_eq!(delete_data(dir.path()), [dir.path().join("secret.key")]);
+        assert!(!dir.path().join("devices.json").exists());
+    }
+
+    #[test]
+    fn another_program_s_appimage_is_not_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mount");
+        std::fs::create_dir_all(mount.join("usr/bin")).unwrap();
+        let (inside, outside) = (mount.join("usr/bin/Sharere"), dir.path().join("Sharere"));
+        std::fs::write(&inside, b"x").unwrap();
+        std::fs::write(&outside, b"x").unwrap();
+        let image = Path::new("/home/me/Some.AppImage");
+        assert_eq!(appimage_of(&inside, image, &mount).as_deref(), Some(image));
+        assert_eq!(appimage_of(&outside, image, &mount), None);
+        assert_eq!(appimage_of(&outside, image, &dir.path().join("gone")), None);
     }
 
     #[test]

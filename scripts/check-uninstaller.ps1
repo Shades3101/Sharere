@@ -44,14 +44,23 @@ Assert ((Test-Path "$dir\secret.key") -and (Get-FileHash "$dir\secret.key").Hash
 
 Install-AndRun
 Assert ((Get-FileHash "$dir\secret.key").Hash -eq $key) "installed again, it's the same device"
-# An update (the installer runs the old uninstaller this way) keeps everything.
+Set-Content "$dir\logs\not sharere's.txt" "keep"
+# An update keeps everything.
 Start-Process $Setup "/P /UPDATE" -Wait
 Assert ((Get-FileHash "$dir\secret.key").Hash -eq $key) "an update keeps the key"
-Start-Process $exe "--hidden"
-Start-Sleep 5
+# So does the uninstaller when it runs for an update, whatever it's told.
+Uninstall @("/UPDATE", "/DELETEAPPDATA")
+Assert ((Test-Path "$dir\secret.key") -and (Get-FileHash "$dir\secret.key").Hash -eq $key) "uninstalling for an update keeps the key"
 
+# With the window open, so the web view's processes are still running.
+Start-Process $Setup "/S" -Wait
+Wait-For { Test-Path $exe } "installed"
+Start-Process $exe
+Wait-For { Test-Path "$web\EBWebView" } "the window opened"
+Start-Sleep 10
 Uninstall @("/DELETEAPPDATA")
-$left = @(Get-ChildItem $dir -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
-Assert (($left -join ",") -eq "my own.txt") "only the user's own file is left (found: $($left -join ', '))"
+Start-Sleep 15
+$left = @(Get-ChildItem $dir -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object Name | Sort-Object)
+Assert (($left -join ",") -eq "my own.txt,not sharere's.txt") "only the user's own files are left (found: $($left -join ', '))"
 Assert (-not (Test-Path $web)) "the web view's data is gone"
 Remove-Item $dir -Recurse -Force

@@ -59,8 +59,35 @@
     Delete "$LOCALAPPDATA\Sharere\settings.tmp"
     Delete "$LOCALAPPDATA\Sharere\port"
     Delete "$LOCALAPPDATA\Sharere\lock"
-    RMDir /r "$LOCALAPPDATA\Sharere\logs"
-    RMDir /r "$LOCALAPPDATA\Sharere\clipboard"
+    Delete "$LOCALAPPDATA\Sharere\logs\sharere.log.*"
+    Delete "$LOCALAPPDATA\Sharere\logs\crash.log*"
+    Delete "$LOCALAPPDATA\Sharere\clipboard\Clipboard image *.png"
+    ; Not /r: it would also empty the target of a linked folder.
+    RMDir "$LOCALAPPDATA\Sharere\logs"
+    RMDir "$LOCALAPPDATA\Sharere\clipboard"
     RMDir "$LOCALAPPDATA\Sharere"
+
+    ; The web view's processes end a moment after Sharere and still hold
+    ; their files when Tauri's part deletes this folder: try for 10 seconds.
+    StrCpy $R0 0
+    ${While} $R0 < 20
+    ${AndIf} ${FileExists} "$LOCALAPPDATA\${BUNDLEID}\*.*"
+      RMDir /r "$LOCALAPPDATA\${BUNDLEID}"
+      Sleep 500
+      IntOp $R0 $R0 + 1
+    ${EndWhile}
+
+    ; The key could be held open by another program: say so.
+    ${If} ${FileExists} "$LOCALAPPDATA\Sharere\secret.key"
+    ${OrIf} ${FileExists} "$LOCALAPPDATA\Sharere\devices.json"
+      Sleep 2000
+      Delete "$LOCALAPPDATA\Sharere\secret.key"
+      Delete "$LOCALAPPDATA\Sharere\devices.json"
+      RMDir "$LOCALAPPDATA\Sharere"
+      ${If} ${FileExists} "$LOCALAPPDATA\Sharere\secret.key"
+      ${OrIf} ${FileExists} "$LOCALAPPDATA\Sharere\devices.json"
+        MessageBox MB_OK|MB_ICONEXCLAMATION "Sharere was removed, but this device's key or pairings couldn't be deleted. Delete this folder yourself:$\n$\n$LOCALAPPDATA\Sharere" /SD IDOK
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
 !macroend

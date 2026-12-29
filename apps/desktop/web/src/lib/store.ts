@@ -47,6 +47,8 @@ export interface AppInfo {
   version: string;
   os: Os;
   autostart: boolean;
+  /** Installed as a Linux package: removing it needs one more step. */
+  package?: boolean;
   settings: Settings;
 }
 

@@ -5,7 +5,7 @@ All notable changes to Sharere are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (see
 [docs/ROADMAP.md](docs/ROADMAP.md#versioning-rules)).
 
-## [Unreleased]
+## [0.9.2] - 2026-12-31
 
 ### Changed
 - Through the internet, Sharere now looks for a direct connection for up to
